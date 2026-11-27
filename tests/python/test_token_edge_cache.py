@@ -74,11 +74,18 @@ def test_protocol_sequence_shared_compiler(reverse):
         assert_mask_matches_accept(matcher)
 
 
-def test_old_compiled_masks_are_invalidated():
+@pytest.mark.parametrize(
+    "version",
+    [
+        "v13-maxlength-20260907-minlength-20260909-fsm32-20260913-k3tokens-20260917",
+        "v13-maxlength-20260907-minlength-20260909-fsm32-20260913-k3tokens-20260917-tokenhash-1",
+        "v13-maxlength-20260907-minlength-20260909-fsm32-20260913-k3tokens-20260917-tokenhash-1"
+        "-cachefix-1",
+    ],
+)
+def test_old_compiled_masks_are_invalidated(version):
     compiled = xgr.GrammarCompiler(INFO).compile_regex("string")
     artifact = json.loads(compiled.serialize_json())
-    artifact["__VERSION__"] = (
-        "v13-maxlength-20260907-minlength-20260909-fsm32-20260913-k3tokens-20260917"
-    )
+    artifact["__VERSION__"] = version
     with pytest.raises(xgr.DeserializeVersionError):
         xgr.CompiledGrammar.deserialize_json(json.dumps(artifact), INFO)

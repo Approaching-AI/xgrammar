@@ -7,7 +7,6 @@
 
 #include <xgrammar/xgrammar.h>
 
-#include <bitset>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -1045,14 +1044,6 @@ inline uint32_t CodepointToPackedUTF8(uint32_t codepoint) {
 
 class GrammarFSMBuilderImpl {
  public:
-  const static uint32_t kMax1ByteUnicode = 0x7F;
-  const static uint32_t kMin2BytesUnicode = 0xC080;
-  const static uint32_t kMax2BytesUnicode = 0xDFBF;
-  const static uint32_t kMin3BytesUnicode = 0xE08080;
-  const static uint32_t kMax3BytesUnicode = 0xEFBFBF;
-  const static uint32_t kMin4BytesUnicode = 0xF0808080;
-  const static uint32_t kMax4BytesUnicode = 0xF7BFBFBF;
-
   void Apply(Grammar* grammar) {
     FSM complete_fsm;
     std::vector<std::optional<FSMWithStartEndWithSize>> per_rule_fsms((*grammar)->NumRules());
@@ -1119,14 +1110,12 @@ class GrammarFSMBuilderImpl {
   static std::optional<FSMWithStartEnd> Sequence(const GrammarExpr& expr, const Grammar& grammar);
   static std::optional<FSMWithStartEnd> Choices(const GrammarExpr& expr, const Grammar& grammar);
   static std::optional<FSMWithStartEnd> TagDispatch(const Grammar::Impl::TagDispatch& tag_dispatch);
-  static void AddCharacterRange(FSMWithStartEnd& fsm, int from, int to, uint32_t min, uint32_t max);
   /* Building tool functions.*/
   static std::optional<FSMWithStartEnd> BuildTagDispatch(
       const std::vector<std::pair<std::string, int>>& string_trigger_rules,
       bool loop_after_dispatch,
       const std::vector<std::string>& excluded_strings
   );
-  static FSMWithStartEnd BuildNegativeCharacterClass(const GrammarExpr& expr);
 };
 
 // This function will add a range [min, max] of characters to the FSM, and the length
@@ -1212,7 +1201,7 @@ void AddSameLengthCharacterRange(
     if ((max & 0x00FFFF) != 0xBFBF) {
       int tmp_state_max = fsm.AddState();
       fsm.GetFsm().AddEdge(from, tmp_state_max, byte_max[2], byte_max[2]);
-      AddSameLengthCharacterRange(fsm, tmp_state_max, to, 0x0080, (max & 0x00FFFF));
+      AddSameLengthCharacterRange(fsm, tmp_state_max, to, 0x8080, (max & 0x00FFFF));
     } else {
       byte_max[2]++;
     }
@@ -1261,164 +1250,66 @@ void AddSameLengthCharacterRange(
   return;
 }
 
-// This function will add a range [min, max] of unicode characters to the FSM.
-void GrammarFSMBuilderImpl::AddCharacterRange(
-    FSMWithStartEnd& fsm, int from, int to, uint32_t min, uint32_t max
+static constexpr uint32_t kMaxUnicodeCodepoint = 0x10FFFF;
+
+static void AddCodepointRange(
+    FSMWithStartEnd& fsm, int from, int to, uint32_t low, uint32_t high
 ) {
-  XGRAMMAR_CHECK(min <= max) << "Invalid character range: min (" << min << ") > max (" << max
+  XGRAMMAR_CHECK(low <= high) << "Invalid character range: min (" << low << ") > max (" << high
                              << ")";
-  // Ensure max and min are valid unicode value.
-  if (max > kMax4BytesUnicode) {
-    max = kMax4BytesUnicode;
-  } else if (max > kMax3BytesUnicode) {
-    if (max < kMin4BytesUnicode) {
-      max = kMax3BytesUnicode;
-    }
-  } else if (max > kMax2BytesUnicode) {
-    if (max < kMin3BytesUnicode) {
-      max = kMax2BytesUnicode;
-    }
-  } else if (max < kMin2BytesUnicode && (max > kMax1ByteUnicode)) {
-    max = kMax1ByteUnicode;
-  }
-
-  if (min > kMax4BytesUnicode) {
-    min = kMax4BytesUnicode;
-  } else if (min > kMax3BytesUnicode) {
-    if (min < kMin4BytesUnicode) {
-      min = kMin4BytesUnicode;
-    }
-  } else if (min > kMax2BytesUnicode) {
-    if (min < kMin3BytesUnicode) {
-      min = kMin3BytesUnicode;
-    }
-  } else if (min < kMin2BytesUnicode && (min > kMax1ByteUnicode)) {
-    min = kMin2BytesUnicode;
-  }
-
-  // Step2. Divide the range into several ranges, which contain characters with different lengths.
-  if (max <= kMax1ByteUnicode) {
-    AddSameLengthCharacterRange(fsm, from, to, min, max);
-    return;
-  }
-  if (max <= kMax2BytesUnicode) {
-    if (min >= kMin2BytesUnicode) {
-      AddSameLengthCharacterRange(fsm, from, to, min, max);
-    } else {
-      AddSameLengthCharacterRange(fsm, from, to, min, kMax1ByteUnicode);
-      AddSameLengthCharacterRange(fsm, from, to, kMin2BytesUnicode, max);
-    }
-    return;
-  }
-  if (max <= kMax3BytesUnicode) {
-    if (min >= kMin3BytesUnicode) {
-      AddSameLengthCharacterRange(fsm, from, to, min, max);
-    } else if (min >= kMin2BytesUnicode) {
-      AddSameLengthCharacterRange(fsm, from, to, min, kMax2BytesUnicode);
-      AddSameLengthCharacterRange(fsm, from, to, kMin3BytesUnicode, max);
-    } else {
-      AddSameLengthCharacterRange(fsm, from, to, min, kMax1ByteUnicode);
-      AddSameLengthCharacterRange(fsm, from, to, kMin2BytesUnicode, kMax2BytesUnicode);
-      AddSameLengthCharacterRange(fsm, from, to, kMin3BytesUnicode, max);
-    }
-    return;
-  }
-  XGRAMMAR_CHECK(max <= kMax4BytesUnicode);
-  if (min >= kMin4BytesUnicode) {
-    AddSameLengthCharacterRange(fsm, from, to, min, max);
-  } else if (min >= kMin3BytesUnicode) {
-    AddSameLengthCharacterRange(fsm, from, to, min, kMax3BytesUnicode);
-    AddSameLengthCharacterRange(fsm, from, to, kMin4BytesUnicode, max);
-  } else if (min >= kMin2BytesUnicode) {
-    AddSameLengthCharacterRange(fsm, from, to, min, kMax2BytesUnicode);
-    AddSameLengthCharacterRange(fsm, from, to, kMin3BytesUnicode, kMax3BytesUnicode);
-    AddSameLengthCharacterRange(fsm, from, to, kMin4BytesUnicode, max);
-  } else {
-    AddSameLengthCharacterRange(fsm, from, to, min, kMax1ByteUnicode);
-    AddSameLengthCharacterRange(fsm, from, to, kMin2BytesUnicode, kMax2BytesUnicode);
-    AddSameLengthCharacterRange(fsm, from, to, kMin3BytesUnicode, kMax3BytesUnicode);
-    AddSameLengthCharacterRange(fsm, from, to, kMin4BytesUnicode, max);
-  }
-  return;
-}
-
-FSMWithStartEnd GrammarFSMBuilderImpl::BuildNegativeCharacterClass(const GrammarExpr& expr) {
-  XGRAMMAR_DCHECK(
-      expr.type == ExprType::kCharacterClass || expr.type == ExprType::kCharacterClassStar
-  );
-  XGRAMMAR_DCHECK(expr[0]);  // Negative character class should be true.
-  std::bitset<128> char_set;
-  for (int i = 1; i < static_cast<int>(expr.size()); i += 2) {
-    uint8_t byte_min = static_cast<uint8_t>(expr[i]);
-    uint8_t byte_max = static_cast<uint8_t>(expr[i + 1]);
-    if (byte_max > 128) {
-      XGRAMMAR_LOG(WARNING) << "Negative Character class contains byte greater than 127, "
-                            << "clamping to 127.";
-      byte_max = 127;
-    }
-    for (uint8_t j = byte_min; j <= byte_max; ++j) {
-      char_set.set(j);
-    }
-  }
-
-  // Construct the basic FSM.
-  FSMWithStartEnd result_fsm;
-  int start_state = result_fsm.AddState();
-  bool is_star = expr.type == ExprType::kCharacterClassStar;
-  result_fsm.SetStartState(start_state);
-  int end_state = -1;
-  if (is_star) {
-    end_state = start_state;
-  } else {
-    end_state = result_fsm.AddState();
-  }
-  result_fsm.AddEndState(end_state);
-  int left_bound = -1;
-  for (int i = 0; i < 128; ++i) {
-    if (!char_set[i]) {
-      left_bound = i;
-      int right_bound = i + 1;
-      while (right_bound < 128 && !char_set[right_bound]) {
-        right_bound++;
-      }
-      result_fsm.GetFsm().AddEdge(
-          start_state,
-          end_state,
-          static_cast<uint8_t>(left_bound),
-          static_cast<uint8_t>(right_bound - 1)
+  // Split in codepoint space, then encode each endpoint. Packed byte minima such
+  // as C0 80 and E0 80 80 are overlong encodings, not valid range starts.
+  constexpr uint32_t width_ends[] = {0x7F, 0x7FF, 0xFFFF, kMaxUnicodeCodepoint};
+  for (uint32_t width_end : width_ends) {
+    if (low <= width_end) {
+      uint32_t end = std::min(high, width_end);
+      AddSameLengthCharacterRange(
+          fsm, from, to, CodepointToPackedUTF8(low), CodepointToPackedUTF8(end)
       );
-      i = right_bound;
+      if (end == high) {
+        return;
+      }
+      low = end + 1;
     }
   }
-  AddCharacterRange(result_fsm, start_state, end_state, kMin2BytesUnicode, kMax4BytesUnicode);
-  return result_fsm;
 }
 
 FSMWithStartEnd GrammarFSMBuilderImpl::CharacterClass(const GrammarExpr& expr) {
-  bool is_negative = expr[0];
   FSMWithStartEnd result_fsm;
-  if (is_negative) {
-    result_fsm = BuildNegativeCharacterClass(expr);
-    return result_fsm;
-  }
   int start_state = result_fsm.AddState();
   result_fsm.SetStartState(start_state);
-  bool is_star = expr.type == ExprType::kCharacterClassStar;
-  int end_state = -1;
-  if (is_star) {
-    end_state = start_state;
-  } else {
-    end_state = result_fsm.AddState();
-  }
+  int end_state = expr.type == ExprType::kCharacterClassStar ? start_state : result_fsm.AddState();
   result_fsm.AddEndState(end_state);
-  for (int i = 1; i < static_cast<int>(expr.size()); i += 2) {
-    uint32_t codepoint_min = static_cast<uint32_t>(expr[i]);
-    uint32_t codepoint_max = static_cast<uint32_t>(expr[i + 1]);
-    // Convert Unicode codepoints to packed UTF-8 format for AddCharacterRange
-    uint32_t packed_min = CodepointToPackedUTF8(codepoint_min);
-    uint32_t packed_max = CodepointToPackedUTF8(codepoint_max);
-    AddCharacterRange(result_fsm, start_state, end_state, packed_min, packed_max);
+  if (!expr[0]) {
+    for (int i = 1; i < static_cast<int>(expr.size()); i += 2) {
+      AddCodepointRange(result_fsm, start_state, end_state, expr[i], expr[i + 1]);
+    }
+    return result_fsm;
   }
+
+  // Complement decoded codepoints, not their low bytes. Sorting also makes
+  // overlaps and duplicate exclusions monotonically advance the complement.
+  std::vector<std::pair<uint32_t, uint32_t>> excluded;
+  excluded.reserve((expr.size() - 1) / 2);
+  for (int i = 1; i < static_cast<int>(expr.size()); i += 2) {
+    excluded.emplace_back(expr[i], expr[i + 1]);
+  }
+  std::sort(excluded.begin(), excluded.end());
+  uint32_t next = 0;
+  for (const auto& [low, high] : excluded) {
+    XGRAMMAR_CHECK(low <= high) << "Invalid character range: min (" << low << ") > max (" << high
+                               << ")";
+    if (low > next) {
+      AddCodepointRange(
+          result_fsm, start_state, end_state, next, std::min(low - 1, kMaxUnicodeCodepoint)
+      );
+    }
+    if (high >= kMaxUnicodeCodepoint) {
+      return result_fsm;
+    }
+    next = std::max(next, high + 1);
+  }
+  AddCodepointRange(result_fsm, start_state, end_state, next, kMaxUnicodeCodepoint);
   return result_fsm;
 }
 
@@ -1986,6 +1877,18 @@ class RootRuleRenamerImpl {
   }
 };
 
+// Mix each value first (SplitMix64 finalizer). With raw small integers,
+// consecutive values such as character ranges [0-3] and [1-t] can cancel out.
+template <typename... Args>
+uint64_t HashCombineMixed(Args... args) {
+  auto mix = [](uint64_t value) {
+    value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ull;
+    value = (value ^ (value >> 27)) * 0x94d049bb133111ebull;
+    return value ^ (value >> 31);
+  };
+  return HashCombine(mix(static_cast<uint64_t>(args))...);
+}
+
 class GrammarFSMHasherImpl {
  public:
   void Apply(Grammar* grammar);
@@ -2011,9 +1914,9 @@ class GrammarFSMHasherImpl {
       const;
 
   /*!
-   * \brief Get the hash value of a fsm, with a given grammar.
+   * \brief Get the FSM hash. Partial hashes may omit one unresolved start-state reference.
    */
-  uint64_t HashFsm(int fsm_index);
+  std::optional<uint64_t> HashFsm(int fsm_index, bool allow_unknown_at_start = false);
 
   /*!
    * \brief Find a simple cycle in the reference graph, And hash the
@@ -2032,8 +1935,6 @@ class GrammarFSMHasherImpl {
    * find a simple fsm again.
    */
   int32_t FindSimpleFsmCanBeHashed();
-
-  std::pair<bool, uint64_t> IsPartialHashable(int fsm_index);
 };
 
 uint64_t GrammarFSMHasherImpl::HashTerminalEdge(
@@ -2041,12 +1942,11 @@ uint64_t GrammarFSMHasherImpl::HashTerminalEdge(
 ) const {
   if (edge.IsToken() || edge.IsExcludeToken()) {
     const auto& ids = canonical_token_sets_.at(edge.GetAuxIndex());
-    seed = HashCombine(seed, source, edge.min, ids.size());
-    for (int32_t id : ids) HashCombineBinary(seed, id);
-    HashCombineBinary(seed, target);
+    seed = HashCombineMixed(seed, source, edge.min, ids.size(), target);
+    for (int32_t id : ids) seed = HashCombineMixed(seed, id);
     return seed;
   }
-  return HashCombine(seed, source, edge.min, edge.max, target);
+  return HashCombineMixed(seed, source, edge.min, edge.max, target);
 }
 
 bool GrammarFSMHasherImpl::FindSimpleCycle() {
@@ -2100,14 +2000,14 @@ void GrammarFSMHasherImpl::HashSimpleCycle(const std::vector<int32_t>& simple_cy
   std::vector<uint64_t> local_cycle_hash;
   local_cycle_hash.reserve(simple_cycle.size());
   for (const auto& cycle_id : simple_cycle) {
-    local_cycle_hash.push_back(HashFsm(cycle_id));
+    local_cycle_hash.push_back(HashFsm(cycle_id).value());
   }
   std::vector<uint64_t> local_cycle_hash_copy = local_cycle_hash;
   for (int i = 0; i < static_cast<int>(local_cycle_hash.size()); i++) {
     uint64_t current_hash = 0;
     for (int j = 0; j < static_cast<int>(local_cycle_hash.size()); j++) {
       current_hash =
-          HashCombine(current_hash, local_cycle_hash_copy[(i + j) % local_cycle_hash.size()]);
+          HashCombineMixed(current_hash, local_cycle_hash_copy[(i + j) % local_cycle_hash.size()]);
     }
     local_cycle_hash[i] = current_hash;
   }
@@ -2151,6 +2051,7 @@ void GrammarFSMHasherImpl::Apply(Grammar* grammar) {
   grammar_ = grammar;
   grammar->ImplPtr()->per_rule_fsm_hashes =
       std::vector<std::optional<uint64_t>>((*grammar)->NumRules());
+  grammar->ImplPtr()->per_rule_fsm_hash_is_partial.assign((*grammar)->NumRules(), false);
   grammar->ImplPtr()->per_rule_fsm_new_state_ids.resize((*grammar)->NumRules());
   ref_graph_from_referee_to_referrer_.clear();
   ref_graph_from_referrer_to_referee_.clear();
@@ -2264,17 +2165,17 @@ void GrammarFSMHasherImpl::Apply(Grammar* grammar) {
     if (has_inward_edges_[grammar->ImplPtr()->per_rule_fsms[i]->GetFsm().GetStart()]) {
       continue;
     }
-    const auto& [can_be_hashed, hash_value] = IsPartialHashable(i);
-    if (can_be_hashed) {
-      partial_hashed_list.emplace_back(i, hash_value);
+    if (auto hash_value = HashFsm(i, /*allow_unknown_at_start=*/true)) {
+      partial_hashed_list.emplace_back(i, *hash_value);
     }
   }
   for (const auto& [rule_id, hash_value] : partial_hashed_list) {
     grammar->ImplPtr()->per_rule_fsm_hashes[rule_id] = hash_value;
+    grammar->ImplPtr()->per_rule_fsm_hash_is_partial[rule_id] = true;
   }
 }
 
-std::pair<bool, uint64_t> GrammarFSMHasherImpl::IsPartialHashable(int fsm_index) {
+std::optional<uint64_t> GrammarFSMHasherImpl::HashFsm(int fsm_index, bool allow_unknown_at_start) {
   uint64_t hash_result = 0;
   XGRAMMAR_DCHECK(fsm_index >= 0 && fsm_index < (*grammar_)->NumRules())
       << "Invalid fsm index: " << fsm_index << " num_rules: " << (*grammar_)->NumRules();
@@ -2283,7 +2184,6 @@ std::pair<bool, uint64_t> GrammarFSMHasherImpl::IsPartialHashable(int fsm_index)
   std::map<int32_t, int32_t> original_state_id_to_new_id;
   original_state_id_to_new_id[fsm.GetStart()] = 0;
   std::queue<int32_t> bfs_queue;
-  std::set<std::pair<uint64_t, int32_t>> hash_and_target;
   bfs_queue.push(fsm.GetStart());
   // Perform a bfs to hash all the edges.
   while (!bfs_queue.empty()) {
@@ -2294,11 +2194,11 @@ std::pair<bool, uint64_t> GrammarFSMHasherImpl::IsPartialHashable(int fsm_index)
 
     // Check if the current state is an end state.
     if (fsm.IsEndState(current_old_state_id)) {
-      hash_result = HashCombine(
+      hash_result = HashCombineMixed(
           hash_result, current_new_state_id, kEndStateFlag, kEndStateFlag, current_new_state_id
       );
     } else {
-      hash_result = HashCombine(
+      hash_result = HashCombineMixed(
           hash_result,
           current_new_state_id,
           kNotEndStateFlag,
@@ -2310,39 +2210,46 @@ std::pair<bool, uint64_t> GrammarFSMHasherImpl::IsPartialHashable(int fsm_index)
     // Hash the edges.
 
     // First, check the edges which are rule references (including repeat refs).
-    // To keep consistent, we need to sort them with hashes.
+    // Sort references for this source only, keeping the full 64-bit key and its bounds.
+    std::set<std::pair<uint64_t, int32_t>> hash_and_target;
     int32_t unhashed_rules_count = 0;
-    auto hash_rule_like_edge = [&](int32_t ref_rule_id, int32_t target) {
+    auto hash_rule_like_edge = [&](int32_t ref_rule_id,
+                                   int32_t target,
+                                   std::optional<std::pair<int32_t, int32_t>> bounds) {
+      uint64_t referee_hash;
       if (ref_rule_id == fsm_index) {
-        hash_and_target.insert({kSelfRecursionFlag, target});
-        return true;
-      }
-      if (!grammar_->ImplPtr()->per_rule_fsm_hashes[ref_rule_id].has_value()) {
-        if (!is_start) {
+        // A self-reference can bring the missing start state into any state's mask.
+        if (allow_unknown_at_start) {
           return false;
-        } else {
-          unhashed_rules_count++;
-          if (unhashed_rules_count > 1) {
-            return false;
-          }
-          hash_and_target.insert({kUnKnownFlag, target});
         }
-        return true;
+        referee_hash = kSelfRecursionFlag;
+      } else if (auto hash = grammar_->ImplPtr()->per_rule_fsm_hashes[ref_rule_id]) {
+        referee_hash = *hash;
+      } else {
+        XGRAMMAR_CHECK(allow_unknown_at_start);
+        if (!is_start || ++unhashed_rules_count > 1) {
+          return false;
+        }
+        referee_hash = kUnKnownFlag;
       }
-      hash_and_target.insert({grammar_->ImplPtr()->per_rule_fsm_hashes[ref_rule_id].value(), target}
-      );
+      auto edge_hash =
+          bounds ? HashCombineMixed(FSMEdge::kRepeatRef, referee_hash, bounds->first, bounds->second)
+                 : HashCombineMixed(FSMEdge::kRuleRef, referee_hash);
+      hash_and_target.emplace(edge_hash, target);
       return true;
     };
 
     for (const auto& edge : sorted_edges_[current_old_state_id]) {
       if (edge.IsRuleRef()) {
-        if (!hash_rule_like_edge(edge.GetRefRuleId(), edge.target)) {
-          return {false, 0};
+        if (!hash_rule_like_edge(edge.GetRefRuleId(), edge.target, std::nullopt)) {
+          return std::nullopt;
         }
       } else if (edge.IsRepeatRef()) {
         auto info = grammar_->ImplPtr()->complete_fsm.GetRepeatEdgeInfo(edge.GetAuxIndex());
-        if (!hash_rule_like_edge(info.RuleId(), edge.target)) {
-          return {false, 0};
+        if (!hash_rule_like_edge(
+                info.RuleId(), edge.target, std::make_pair(info.Lower(), info.Upper())
+            )) {
+          return std::nullopt;
         }
       }
     }
@@ -2355,105 +2262,7 @@ std::pair<bool, uint64_t> GrammarFSMHasherImpl::IsPartialHashable(int fsm_index)
         bfs_queue.push(target);
       }
       int32_t target_new_id = original_state_id_to_new_id[target];
-      hash_result = HashCombine(hash_result, current_new_state_id, hash, target_new_id);
-    }
-
-    // Then, check the edges which are not rule/repeat references.
-    for (const auto& edge : sorted_edges_[current_old_state_id]) {
-      if (original_state_id_to_new_id.find(edge.target) == original_state_id_to_new_id.end()) {
-        original_state_id_to_new_id[edge.target] =
-            static_cast<int32_t>(original_state_id_to_new_id.size());
-        bfs_queue.push(edge.target);
-      }
-      int32_t target_new_id = original_state_id_to_new_id[edge.target];
-      if (edge.IsRuleRef() || edge.IsRepeatRef()) {
-        continue;
-      }
-      hash_result = HashTerminalEdge(hash_result, current_new_state_id, edge, target_new_id);
-    }
-  }
-  std::vector<std::pair<int32_t, int32_t>> new_id_mapping;
-  new_id_mapping.reserve(original_state_id_to_new_id.size());
-  for (const auto& [original_state_id, new_state_id] : original_state_id_to_new_id) {
-    new_id_mapping.emplace_back(original_state_id, new_state_id);
-  }
-  grammar_->ImplPtr()->per_rule_fsm_new_state_ids[fsm_index] = new_id_mapping;
-  return {true, hash_result};
-}
-
-uint64_t GrammarFSMHasherImpl::HashFsm(int fsm_index) {
-  uint64_t hash_result = 0;
-  XGRAMMAR_DCHECK(fsm_index >= 0 && fsm_index < (*grammar_)->NumRules())
-      << "Invalid fsm index: " << fsm_index << " num_rules: " << (*grammar_)->NumRules();
-  XGRAMMAR_DCHECK(grammar_->ImplPtr()->per_rule_fsms[fsm_index].has_value());
-  const auto& fsm = grammar_->ImplPtr()->per_rule_fsms[fsm_index].value().GetFsm();
-  std::map<int32_t, int32_t> original_state_id_to_new_id;
-  original_state_id_to_new_id[fsm.GetStart()] = 0;
-  std::queue<int32_t> bfs_queue;
-  std::set<std::pair<int32_t, int32_t>> hash_and_target;
-  bfs_queue.push(fsm.GetStart());
-
-  // Perform a bfs to hash all the edges.
-  while (!bfs_queue.empty()) {
-    int current_old_state_id = bfs_queue.front();
-    int current_new_state_id = original_state_id_to_new_id[current_old_state_id];
-    bfs_queue.pop();
-
-    // Check if the current state is an end state.
-    if (fsm.IsEndState(current_old_state_id)) {
-      hash_result = HashCombine(
-          hash_result, current_new_state_id, kEndStateFlag, kEndStateFlag, current_new_state_id
-      );
-    } else {
-      hash_result = HashCombine(
-          hash_result,
-          current_new_state_id,
-          kNotEndStateFlag,
-          kNotEndStateFlag,
-          current_new_state_id
-      );
-    }
-
-    // Hash the edges.
-
-    // First, check the edges which are rule references (including repeat refs).
-    // To keep consistent, we need to sort them with hashes.
-    for (const auto& edge : sorted_edges_[current_old_state_id]) {
-      if (edge.IsRuleRef()) {
-        int32_t ref_rule_id = edge.GetRefRuleId();
-        if (ref_rule_id == fsm_index) {
-          hash_and_target.insert({kSelfRecursionFlag, edge.target});
-        } else {
-          XGRAMMAR_CHECK(grammar_->ImplPtr()->per_rule_fsm_hashes[ref_rule_id].has_value());
-          hash_and_target.insert(
-              {grammar_->ImplPtr()->per_rule_fsm_hashes[ref_rule_id].value(), edge.target}
-          );
-        }
-      } else if (edge.IsRepeatRef()) {
-        auto info = grammar_->ImplPtr()->complete_fsm.GetRepeatEdgeInfo(edge.GetAuxIndex());
-        int32_t ref_rule_id = info.RuleId();
-        if (ref_rule_id == fsm_index) {
-          uint64_t base_hash = kSelfRecursionFlag;
-          uint64_t repeat_hash = HashCombine(base_hash, info.Lower(), info.Upper());
-          hash_and_target.insert({repeat_hash, edge.target});
-        } else {
-          XGRAMMAR_CHECK(grammar_->ImplPtr()->per_rule_fsm_hashes[ref_rule_id].has_value());
-          uint64_t base_hash = grammar_->ImplPtr()->per_rule_fsm_hashes[ref_rule_id].value();
-          uint64_t repeat_hash = HashCombine(base_hash, info.Lower(), info.Upper());
-          hash_and_target.insert({static_cast<int32_t>(repeat_hash), edge.target});
-        }
-      }
-    }
-
-    // Hash them.
-    for (const auto& [hash, target] : hash_and_target) {
-      if (original_state_id_to_new_id.find(target) == original_state_id_to_new_id.end()) {
-        original_state_id_to_new_id[target] =
-            static_cast<int32_t>(original_state_id_to_new_id.size());
-        bfs_queue.push(target);
-      }
-      int32_t target_new_id = original_state_id_to_new_id[target];
-      hash_result = HashCombine(hash_result, current_new_state_id, hash, target_new_id);
+      hash_result = HashCombineMixed(hash_result, current_new_state_id, hash, target_new_id);
     }
 
     // Then, check the edges which are not rule/repeat references.
@@ -2492,33 +2301,27 @@ std::optional<uint64_t> GrammarFSMHasherImpl::HashSequence(
       << "GrammarExpr is not a sequence";
   for (const auto& expr_id : sequence_expr) {
     const auto& expr = grammar->GetGrammarExpr(expr_id);
-    hash_result = HashCombine(hash_result, static_cast<int32_t>(expr.type));
+    hash_result = HashCombineMixed(hash_result, static_cast<int32_t>(expr.type), expr.size());
     switch (expr.type) {
       case (GrammarExprType::kByteString):
       case (GrammarExprType::kCharacterClass):
       case (GrammarExprType::kCharacterClassStar):
       case (GrammarExprType::kEmptyStr): {
         for (const auto& element : expr) {
-          hash_result = HashCombine(hash_result, element);
+          hash_result = HashCombineMixed(hash_result, element);
         }
         break;
       }
-      case (GrammarExprType::kRuleRef): {
-        if (grammar->per_rule_fsm_hashes[expr[0]].has_value()) {
-          hash_result = HashCombine(hash_result, grammar->per_rule_fsm_hashes[expr[0]].value());
-        } else {
-          return std::nullopt;
-        }
-        break;
-      }
+      case (GrammarExprType::kRuleRef):
       case (GrammarExprType::kRepeat): {
-        if (grammar->per_rule_fsm_hashes[expr[0]].has_value()) {
-          hash_result = HashCombine(hash_result, grammar->per_rule_fsm_hashes[expr[0]].value());
-        } else {
+        auto ref_hash = grammar->per_rule_fsm_hashes[expr[0]];
+        if (!ref_hash || grammar->per_rule_fsm_hash_is_partial[expr[0]]) {
           return std::nullopt;
         }
-        hash_result = HashCombine(hash_result, expr[1]);
-        hash_result = HashCombine(hash_result, expr[2]);
+        hash_result = HashCombineMixed(hash_result, *ref_hash);
+        if (expr.type == GrammarExprType::kRepeat) {
+          hash_result = HashCombineMixed(hash_result, expr[1], expr[2]);
+        }
         break;
       }
       case (GrammarExprType::kSequence):
@@ -2532,7 +2335,7 @@ std::optional<uint64_t> GrammarFSMHasherImpl::HashSequence(
       case (GrammarExprType::kToken):
       case (GrammarExprType::kExcludeToken): {
         for (const auto& element : expr) {
-          hash_result = HashCombine(hash_result, element);
+          hash_result = HashCombineMixed(hash_result, element);
         }
         break;
       }

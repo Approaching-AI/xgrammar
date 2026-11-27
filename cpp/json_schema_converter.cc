@@ -207,25 +207,58 @@ std::string SchemaParser::ComputeCacheKey(const picojson::value& schema) {
       "$comment",
       "$schema",
   };
+  static const std::unordered_set<std::string> kSchemaMapKeys = {
+      "properties", "patternProperties", "$defs", "definitions", "dependentSchemas",
+  };
+  static const std::unordered_set<std::string> kSubschemaKeys = {
+      "items",
+      "prefixItems",
+      "unevaluatedItems",
+      "additionalProperties",
+      "unevaluatedProperties",
+      "propertyNames",
+      "anyOf",
+      "oneOf",
+      "allOf",
+  };
 
   if (schema.is<picojson::object>()) {
     std::string result = "{";
-    std::vector<std::pair<std::string, picojson::value>> sorted_kv;
-    for (const auto& kv : schema.get<picojson::object>()) {
-      if (kSkippedKeys.count(kv.first) == 0) {
-        sorted_kv.push_back(kv);
+    const auto& object = schema.get<picojson::object>();
+    std::vector<const picojson::object::value_type*> fields;
+    fields.reserve(object.size());
+    for (const auto& field : object) {
+      if (!kSkippedKeys.count(field.first)) {
+        fields.push_back(&field);
       }
     }
-    std::sort(sorted_kv.begin(), sorted_kv.end(), [](const auto& lhs, const auto& rhs) {
-      return lhs.first < rhs.first;
+    // Deduplicate re-ordered schema keywords without copying nested values.
+    std::sort(fields.begin(), fields.end(), [](const auto* lhs, const auto* rhs) {
+      return lhs->first < rhs->first;
     });
-    int64_t idx = 0;
-    for (const auto& [key, value] : sorted_kv) {
-      if (idx != 0) {
+    for (const auto* field : fields) {
+      const auto& [key, value] = *field;
+      if (result.size() > 1) {
         result += ",";
       }
-      ++idx;
-      result += "\"" + key + "\":" + ComputeCacheKey(value);
+      result += picojson::value(key).serialize(false) + ":";
+      if (kSchemaMapKeys.count(key) && value.is<picojson::object>()) {
+        const auto& schemas = value.get<picojson::object>();
+        result += "{";
+        const char* separator = "";
+        for (const auto& name : schemas.ordered_keys()) {
+          result += separator;
+          result +=
+              picojson::value(name).serialize(false) + ":" + ComputeCacheKey(schemas.at(name));
+          separator = ",";
+        }
+        result += "}";
+      } else if (kSubschemaKeys.count(key)) {
+        result += ComputeCacheKey(value);
+      } else {
+        // Literal data (notably const/enum) must retain field names and member order.
+        result += value.serialize(false);
+      }
     }
     return result + "}";
   } else if (schema.is<picojson::array>()) {
@@ -262,6 +295,15 @@ Result<SchemaSpecPtr, SchemaError> SchemaParser::Parse(
     std::optional<std::string> default_type
 ) {
   std::string cache_key = ComputeCacheKey(schema);
+  if (default_type && schema.is<picojson::object>()) {
+    const auto& obj = schema.get<picojson::object>();
+    // These branches ignore default_type. Otherwise the same schema (e.g. {} or
+    // {"pattern":"..."}) can have different meanings in propertyNames and elsewhere.
+    if (!obj.count("type") && !obj.count("$ref") && !obj.count("const") && !obj.count("enum") &&
+        !obj.count("anyOf") && !obj.count("oneOf") && !obj.count("allOf")) {
+      cache_key = *default_type + ":" + cache_key;
+    }
+  }
   if (schema_cache_.count(cache_key)) {
     return ResultOk(schema_cache_[cache_key]);
   }

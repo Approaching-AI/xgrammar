@@ -301,6 +301,9 @@ class Grammar::Impl {
    */
   std::vector<std::optional<uint64_t>> per_rule_fsm_hashes;
 
+  /*! \brief Whether a hash omits an unresolved rule reference at the start state. */
+  std::vector<bool> per_rule_fsm_hash_is_partial;
+
   /*!
    * \brief The new state ids of each FSM's states.
    */

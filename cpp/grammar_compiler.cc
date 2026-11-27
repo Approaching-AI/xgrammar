@@ -792,7 +792,10 @@ AdaptiveTokenMask GrammarMatcherForTokenMaskCache::GetAdaptiveTokenMask(bool is_
 
   // Try to get the crossing cache.
   bool rule_level_cache_is_available =
-      rule_level_cache_.has_value() && grammar_->per_rule_fsm_hashes[init_rule_id_].has_value();
+      rule_level_cache_.has_value() && grammar_->per_rule_fsm_hashes[init_rule_id_].has_value() &&
+      // A partial hash leaves out a reference that contributes to the start mask.
+      !(grammar_->per_rule_fsm_hash_is_partial[init_rule_id_] &&
+        initial_state_.element_id == grammar_->per_rule_fsms[init_rule_id_]->GetFsm().GetStart());
   std::optional<uint64_t> fsm_hash = std::nullopt;
   int32_t new_state_id = -1;
   std::optional<AdaptiveTokenMask> crossing_cache = std::nullopt;
@@ -1058,8 +1061,8 @@ CompiledGrammar GrammarCompilerSub::MultiThreadCompileGrammar(Grammar grammar_un
   // If the compiler is cache-enabled, then we hash the grammars for crossing-grammar caching.
   if (rule_level_cache_.has_value()) {
     GrammarFSMHasher().Apply(&compiled_grammar_impl->grammar);
-    // Keep the 0.2.1 FSM hasher unchanged. Budgeted grammars have a separate
-    // cache namespace: a parent's mask can depend on a child's length bound.
+    // Budgeted grammars have a separate cache namespace: a parent's mask can
+    // depend on a child's length bound.
     bool has_char_budget = false;
     for (int i = 0; i < compiled_grammar_impl->grammar->NumRules(); ++i) {
       has_char_budget |= compiled_grammar_impl->grammar->GetRule(i).max_chars >= 0;
