@@ -8,6 +8,7 @@
 #include <picojson.h>
 
 #include <array>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <stack>
@@ -320,6 +321,27 @@ TokenizerInfo::Impl::Impl(
     trie_subtree_nodes_range_[top_pair.second] = sorted_decoded_vocab_.size();
     prefix_stack.pop();
   }
+  BuildTokenCodepointCounts();
+}
+
+void TokenizerInfo::Impl::BuildTokenCodepointCounts() {
+  token_codepoint_counts_.resize(sorted_decoded_vocab_.size());
+  max_token_codepoints_ = 0;
+  codepoint_limit_masks_.clear();
+  for (int i = 0; i <= kBudgetMaskLimit; ++i) codepoint_limit_masks_.emplace_back(vocab_size_);
+  for (size_t index = 0; index < sorted_decoded_vocab_.size(); ++index) {
+    int32_t count = 0;
+    // Match EarleyParser's byte-wise accounting: a token may start or end
+    // mid-character, and only the leading byte consumes budget.
+    for (unsigned char byte : sorted_decoded_vocab_[index].second) {
+      count += (byte & 0xc0) != 0x80;
+    }
+    token_codepoint_counts_[index] = count;
+    max_token_codepoints_ = std::max(max_token_codepoints_, count);
+    for (int i = count; i <= kBudgetMaskLimit; ++i) {
+      codepoint_limit_masks_[i].Set(sorted_decoded_vocab_[index].first);
+    }
+  }
 }
 
 std::string TokenizerInfo::Impl::DumpMetadata() const {
@@ -499,6 +521,17 @@ std::variant<TokenizerInfo, SerializationError> TokenizerInfo::DeserializeJSON(
   if (auto err = AutoDeserializeJSON(&tokenizer_info, json_string, true, "TokenizerInfo")) {
     return err.value();
   }
+  const auto vocab_size = tokenizer_info.GetVocabSize();
+  if (vocab_size < 0 || vocab_size > std::numeric_limits<int>::max() -
+                                         (DynamicBitset::BITS_PER_BLOCK - 1)) {
+    return ConstructDeserializeError("Invalid vocabulary size", "TokenizerInfo");
+  }
+  for (const auto& item : tokenizer_info.GetSortedDecodedVocab()) {
+    if (item.first < 0 || item.first >= vocab_size) {
+      return ConstructDeserializeError("Token ID outside the vocabulary", "TokenizerInfo");
+    }
+  }
+  tokenizer_info->BuildTokenCodepointCounts();
   return tokenizer_info;
 }
 

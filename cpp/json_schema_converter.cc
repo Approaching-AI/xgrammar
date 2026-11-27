@@ -1440,20 +1440,13 @@ std::string JSONSchemaConverter::GenerateString(
   // Check for length constraints
   if (spec.min_length != 0 || spec.max_length != -1) {
     std::string char_pattern = "[^\"\\\\\\r\\n]";
-    if (spec.max_length >= 0) {
-      auto body = ebnf_script_creator_.AddCharBudgetRule(
-          rule_name + "_characters", char_pattern, spec.min_length, spec.max_length
-      );
-      return "\"\\\"\" " + body + " \"\\\"\"";
-    }
-    std::string repetition;
-    if (spec.max_length == -1) {
-      repetition = "{" + std::to_string(spec.min_length) + ",}";
-    } else {
-      repetition =
-          "{" + std::to_string(spec.min_length) + "," + std::to_string(spec.max_length) + "}";
-    }
-    return "\"\\\"\" " + char_pattern + repetition + " \"\\\"\"";
+    // Use the parser's representable maximum for an omitted upper bound,
+    // rather than expanding the required prefix into repeated rules.
+    const int max_chars = spec.max_length < 0 ? INT32_MAX : spec.max_length;
+    auto body = ebnf_script_creator_.AddCharBudgetRule(
+        rule_name + "_characters", char_pattern, spec.min_length, max_chars
+    );
+    return "\"\\\"\" " + body + " \"\\\"\"";
   }
 
   // Default string

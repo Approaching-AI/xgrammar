@@ -172,24 +172,76 @@ namespace {
 
 using ByteTransitions = std::vector<std::array<int8_t, 256>>;
 
-// Number the reachable nodes from the candidate start so that equivalent
-// character rules can share one vocabulary scan and one stored bitset.
-ByteTransitions GetInRuleTransitions(const Grammar& grammar, const ParserState& state) {
-  const auto& rule = grammar->GetRule(state.rule_id);
-  if (rule.max_chars < 0 || rule.min_chars == 0) return {};
+bool IsInRuleMaskEligible(const Grammar& grammar, int32_t rule_id, bool has_atomic_tokens) {
+  const auto& rule = grammar->GetRule(rule_id);
+  // Leave maxLength-only grammars on their existing path. Building the
+  // additional layouts for them costs substantially more on a cold compile.
+  if (rule.max_chars < 0 || rule.min_chars == 0) return false;
   using GrammarExprType = Grammar::Impl::GrammarExprType;
   auto expr = grammar->GetGrammarExpr(rule.body_expr_id);
   while ((expr.type == GrammarExprType::kChoices || expr.type == GrammarExprType::kSequence) &&
          expr.size() == 1) {
     expr = grammar->GetGrammarExpr(expr[0]);
   }
-  // Only handle a single negative terminal character star: both raw K3
-  // arguments and the quoted JSON body (which excludes quote and backslash).
-  // Other rule shapes continue to use the exact matcher.
   if (expr.type != GrammarExprType::kCharacterClassStar || expr.size() == 0 || expr[0] != 1) {
-    return {};
+    return false;
   }
+  if (has_atomic_tokens) return true;  // Preserve the existing K3 path.
 
+  // Without atomic tokens, only cover the simple finite-budget body emitted
+  // by JSONSchemaConverter::GenerateString. Recognize the exclusion set, not
+  // its order or the generated rule name.
+  constexpr std::array<int32_t, 4> kExcluded = {'"', '\\', '\r', '\n'};
+  if (expr.size() != 1 + 2 * kExcluded.size()) return false;
+  return std::all_of(kExcluded.begin(), kExcluded.end(), [&](int32_t ch) {
+    for (int i = 1; i < static_cast<int>(expr.size()); i += 2) {
+      if (expr[i] == ch && expr[i + 1] == ch) return true;
+    }
+    return false;
+  });
+}
+
+// Prove the next byte on every exit from this rule must be a quote.
+// A token with no quote can then never leave this rule and still be accepted.
+bool HasQuoteFollower(const Grammar& grammar, int32_t rule_id) {
+  using Expr = Grammar::Impl::GrammarExprType;
+  if (rule_id == grammar->GetRootRuleId()) return false;
+  bool seen = false;
+  auto visit = [&](const auto& self, int32_t expr_id, bool followed_by_quote) -> bool {
+    auto expr = grammar->GetGrammarExpr(expr_id);
+    if (expr.type == Expr::kRuleRef && expr[0] == rule_id) {
+      seen = true;
+      return followed_by_quote;
+    }
+    if ((expr.type == Expr::kRepeat && expr[0] == rule_id) ||
+        expr.type == Expr::kTagDispatch || expr.type == Expr::kTokenTagDispatch) {
+      return false;
+    }
+    if (expr.type == Expr::kSequence || expr.type == Expr::kChoices) {
+      for (int i = 0; i < static_cast<int>(expr.size()); ++i) {
+        bool quote = false;
+        if (expr.type == Expr::kSequence && i + 1 < static_cast<int>(expr.size())) {
+          auto next = grammar->GetGrammarExpr(expr[i + 1]);
+          quote = next.type == Expr::kByteString && next.size() > 0 && next[0] == '"';
+        }
+        if (!self(self, expr[i], quote)) return false;
+      }
+    }
+    return true;
+  };
+  for (int i = 0; i < grammar->NumRules(); ++i) {
+    const auto& rule = grammar->GetRule(i);
+    if (!visit(visit, rule.body_expr_id, false) ||
+        (rule.lookahead_assertion_id >= 0 && !visit(visit, rule.lookahead_assertion_id, false))) {
+      return false;
+    }
+  }
+  return seen;
+}
+
+// Number the reachable nodes from the candidate start so that equivalent
+// character rules can share one vocabulary scan and one stored bitset.
+ByteTransitions GetInRuleTransitions(const Grammar& grammar, const ParserState& state) {
   constexpr int kMaxLocalStates = 16;
   std::array<int, kMaxLocalStates> states;
   ByteTransitions next;
@@ -225,12 +277,27 @@ ByteTransitions GetInRuleTransitions(const Grammar& grammar, const ParserState& 
 }  // namespace
 
 void CompiledGrammar::Impl::BuildInRuleTokenMasks() {
-  // Scope the optimization to K3-style atomic grammars. Do not store the
-  // derivative in serialized artifacts or invalidate existing artifacts.
-  if (grammar->atomic_token_ids.empty()) return;
+  // Derived data stays out of serialized artifacts. Identify eligible rules
+  // once and skip the mask-cache traversal when the grammar has none.
+  const bool has_atomic_tokens = !grammar->atomic_token_ids.empty();
+  std::vector<bool> eligible_rules(grammar->NumRules(), false);
+  std::vector<bool> quote_follower(grammar->NumRules(), false);
+  bool has_eligible_rule = false;
+  for (int32_t i = 0; i < grammar->NumRules(); ++i) {
+    if (IsInRuleMaskEligible(grammar, i, has_atomic_tokens)) {
+      eligible_rules[i] = true;
+      quote_follower[i] = !has_atomic_tokens && HasQuoteFollower(grammar, i);
+      has_eligible_rule = true;
+    }
+  }
+  if (!has_eligible_rule) return;
   std::map<ByteTransitions, std::size_t> layouts;
   for (const auto& entry : adaptive_token_mask_cache) {
     const auto& state = entry.first;
+    if (state.rule_id < 0 || state.rule_id >= grammar->NumRules() ||
+        !eligible_rules[state.rule_id]) {
+      continue;
+    }
     auto transitions = GetInRuleTransitions(grammar, state);
     if (transitions.empty()) continue;
     auto [it, inserted] = layouts.try_emplace(std::move(transitions), in_rule_masks_.size());
@@ -247,12 +314,54 @@ void CompiledGrammar::Impl::BuildInRuleTokenMasks() {
       }
     }
     in_rule_mask_indices_.emplace(state, it->second);
+    const auto& adaptive = entry.second;
+    using Store = AdaptiveTokenMask::StoreType;
+    const auto& interior = in_rule_masks_[it->second];
+    constexpr std::size_t kMaxJsonBudgetPlans = 16;
+    if (json_budget_plans_.size() >= kMaxJsonBudgetPlans || !quote_follower[state.rule_id] ||
+        adaptive.store_type == Store::kAccepted ||
+        interior.Count() < tokenizer_info.GetVocabSize() / 4) {
+      continue;
+    }
+    auto& plan = json_budget_plans_[state];
+    plan.interior = DynamicBitset(tokenizer_info.GetVocabSize());
+    const auto& vocab = tokenizer_info.GetSortedDecodedVocab();
+    size_t u = 0, r = 0;
+    for (int i = 0; i < static_cast<int>(vocab.size()); ++i) {
+      while (u < adaptive.uncertain_indices.size() && adaptive.uncertain_indices[u] < i) ++u;
+      while (r < adaptive.rejected_indices.size() && adaptive.rejected_indices[r] < i) ++r;
+      const bool uncertain = u < adaptive.uncertain_indices.size() &&
+                             adaptive.uncertain_indices[u] == i;
+      const auto& [id, token] = vocab[i];
+      const bool accepted = adaptive.store_type == Store::kAcceptedBitset
+                                ? adaptive.accepted_bitset[id]
+                                : !uncertain && (r == adaptive.rejected_indices.size() ||
+                                                 adaptive.rejected_indices[r] != i);
+      if (accepted && interior[id] && token.find('"') == std::string::npos) {
+        plan.interior.Set(id);
+      } else if (accepted || uncertain) {
+        plan.exact_candidates.emplace_back(i, accepted);
+        // If there are many ambiguous tokens, replaying the normal adaptive
+        // mask is preferable to holding a second large candidate list.
+        if (plan.exact_candidates.size() > vocab.size() / 32) {
+          json_budget_plans_.erase(state);
+          break;
+        }
+      }
+    }
   }
 }
 
 const DynamicBitset* CompiledGrammar::Impl::GetInRuleTokenMask(const ParserState& state) const {
   auto it = in_rule_mask_indices_.find(state);
   return it == in_rule_mask_indices_.end() ? nullptr : &in_rule_masks_[it->second];
+}
+
+const CompiledGrammar::Impl::JsonBudgetPlan* CompiledGrammar::Impl::GetJsonBudgetPlan(
+    const ParserState& state
+) const {
+  auto it = json_budget_plans_.find(state);
+  return it == json_budget_plans_.end() ? nullptr : &it->second;
 }
 
 picojson::value SerializeJSONValue(const CompiledGrammar::Impl& impl) {
@@ -299,7 +408,8 @@ std::optional<SerializationError> DeserializeJSONValue(
 
 std::size_t MemorySize(const CompiledGrammar::Impl& impl) {
   return MemorySize(impl.grammar) + MemorySize(impl.adaptive_token_mask_cache) +
-         MemorySize(impl.in_rule_mask_indices_) + MemorySize(impl.in_rule_masks_);
+         MemorySize(impl.in_rule_mask_indices_) + MemorySize(impl.in_rule_masks_) +
+         MemorySize(impl.json_budget_plans_);
 }
 
 std::size_t CompiledGrammar::MemorySizeBytes() const { return MemorySize(*pimpl_); }

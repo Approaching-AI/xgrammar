@@ -28,6 +28,7 @@
 #include "support/logging.h"
 #include "support/thread_pool.h"
 #include "testing.h"
+#include "tokenizer_info_impl.h"
 
 namespace xgrammar {
 
@@ -465,14 +466,7 @@ class GrammarMatcher::Impl : public EarleyParser {
     for (int i = 0; i < grammar_->NumRules(); ++i) {
       has_char_budget_ |= grammar_->GetRule(i).max_chars >= 0;
     }
-    if (has_char_budget_) {
-      for (const auto& entry : tokenizer_info_.GetSortedDecodedVocab()) {
-        int chars = 0;
-        for (unsigned char byte : entry.second) chars += (byte & 0xc0) != 0x80;
-        token_codepoints_.push_back(chars);
-        max_token_codepoints_ = std::max(max_token_codepoints_, chars);
-      }
-    }
+    max_token_codepoints_ = tokenizer_info_->GetMaxTokenCodepoints();
   }
 
   bool AcceptToken(int32_t token_id, bool debug_print = false);
@@ -541,7 +535,6 @@ class GrammarMatcher::Impl : public EarleyParser {
   std::deque<int> token_length_history;
   bool has_char_budget_ = false;
   int max_token_codepoints_ = 0;
-  std::vector<int32_t> token_codepoints_;
 
   bool NeedsCharBudgetCheck(const ParserState& state) const {
     if (!has_char_budget_ || !HasCharBudget(state)) return false;
@@ -894,34 +887,21 @@ bool GrammarMatcher::Impl::FillNextTokenBitmask(
       PushOneStateToCheck(state);
       const std::string* previous = nullptr;
       int matched = 0;
-      size_t accept_index = 0, reject_index = 0, uncertain_index = 0;
       const auto& budget_rule = grammar_->GetRule(state.rule_id);
       int remaining = budget_rule.max_chars - state.repeat_count;
       const bool min_satisfied = state.repeat_count >= budget_rule.min_chars;
       const auto* in_rule_tokens =
           min_satisfied ? nullptr : compiled_grammar_->GetInRuleTokenMask(state);
-      for (size_t token_index = 0; token_index < sorted_decoded_vocab.size(); ++token_index) {
+      const auto& token_codepoints = tokenizer_info_->GetTokenCodepointCounts();
+      auto check_candidate = [&](size_t token_index, bool accepted) {
         const auto& [token_id, token] = sorted_decoded_vocab[token_index];
-        auto contains = [token_index](const std::vector<int32_t>& indices, size_t& cursor) {
-          while (cursor < indices.size() && indices[cursor] < static_cast<int32_t>(token_index))
-            ++cursor;
-          return cursor < indices.size() && indices[cursor] == static_cast<int32_t>(token_index);
-        };
-        bool uncertain = contains(adaptive_token_mask.uncertain_indices, uncertain_index);
-        bool accepted =
-            adaptive_token_mask.store_type == StoreType::kAcceptedBitset
-                ? adaptive_token_mask.accepted_bitset[token_id]
-            : adaptive_token_mask.store_type == StoreType::kAccepted
-                ? contains(adaptive_token_mask.accepted_indices, accept_index)
-                : !uncertain && !contains(adaptive_token_mask.rejected_indices, reject_index);
-        if (!accepted && !uncertain) continue;
         // The minimum gates completion, not a byte path entirely inside this
         // rule. The byte count is monotonic and identical to AdvanceFsm's
         // count. Leave all non-witnessed candidates to exact Earley replay.
-        if (accepted && token_codepoints_[token_index] <= remaining &&
+        if (accepted && token_codepoints[token_index] <= remaining &&
             (min_satisfied || (in_rule_tokens && (*in_rule_tokens)[token_id]))) {
           tmp_accepted_bitset_.Set(token_id);
-          continue;
+          return;
         }
         int common =
             previous ? std::mismatch(token.begin(), token.end(), previous->begin(), previous->end())
@@ -930,7 +910,7 @@ bool GrammarMatcher::Impl::FillNextTokenBitmask(
                      : 0;
         if (common > matched) {
           previous = &token;
-          continue;
+          return;
         }
         PopLastStates(matched - common);
         matched = common;
@@ -939,6 +919,54 @@ bool GrammarMatcher::Impl::FillNextTokenBitmask(
         }
         if (matched == static_cast<int>(token.size())) tmp_accepted_bitset_.Set(token_id);
         previous = &token;
+      };
+      const auto& uncertain = adaptive_token_mask.uncertain_indices;
+      constexpr int limit = TokenizerInfo::Impl::kBudgetMaskLimit;
+      const auto* json_plan =
+          remaining >= 0 && (remaining <= limit || remaining >= max_token_codepoints_)
+              ? compiled_grammar_->GetJsonBudgetPlan(state)
+              : nullptr;
+      if (json_plan) {
+        if (remaining >= max_token_codepoints_) {
+          tmp_accepted_bitset_ |= json_plan->interior;
+        } else {
+          tmp_accepted_bitset_.OrIntersection(
+              json_plan->interior, tokenizer_info_->GetCodepointLimitMask(remaining)
+          );
+        }
+        // Preserve the baseline ordered replay and its accepted fast path for the rest.
+        for (auto [i, accepted] : json_plan->exact_candidates) check_candidate(i, accepted);
+      } else if (adaptive_token_mask.store_type == StoreType::kAccepted) {
+        // Both lists contain sorted vocab indices. Merge without allocating so
+        // exact replay sees the same lexical order and can still reuse prefixes.
+        const auto& accepted = adaptive_token_mask.accepted_indices;
+        size_t a = 0, u = 0;
+        while (a < accepted.size() && u < uncertain.size()) {
+          if (accepted[a] <= uncertain[u]) {
+            auto idx = accepted[a++];
+            if (idx == uncertain[u]) ++u;
+            check_candidate(idx, true);
+          } else {
+            check_candidate(uncertain[u++], false);
+          }
+        }
+        while (a < accepted.size()) check_candidate(accepted[a++], true);
+        while (u < uncertain.size()) check_candidate(uncertain[u++], false);
+      } else {
+        size_t reject_cursor = 0, uncertain_cursor = 0;
+        auto contains = [](const std::vector<int32_t>& indices, size_t& cursor, int32_t idx) {
+          while (cursor < indices.size() && indices[cursor] < idx) ++cursor;
+          return cursor < indices.size() && indices[cursor] == idx;
+        };
+        for (int32_t idx = 0; idx < static_cast<int32_t>(sorted_decoded_vocab.size()); ++idx) {
+          bool is_uncertain = contains(uncertain, uncertain_cursor, idx);
+          const bool is_accepted =
+              adaptive_token_mask.store_type == StoreType::kAcceptedBitset
+                  ? adaptive_token_mask.accepted_bitset[sorted_decoded_vocab[idx].first]
+                  : !is_uncertain &&
+                        !contains(adaptive_token_mask.rejected_indices, reject_cursor, idx);
+          if (is_accepted || is_uncertain) check_candidate(idx, is_accepted);
+        }
       }
       PopLastStates(matched + 1);
       continue;

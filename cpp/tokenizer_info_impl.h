@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "support/dynamic_bitset.h"
 #include "support/reflection.h"
 #include "xgrammar/tokenizer_info.h"
 
@@ -39,6 +40,15 @@ class TokenizerInfo::Impl {
   const std::vector<int32_t>& GetTokenIdToSortedVocabIndex() const {
     return token_id_to_sorted_vocab_index_;
   }
+  const std::vector<int32_t>& GetTokenCodepointCounts() const { return token_codepoint_counts_; }
+  int32_t GetMaxTokenCodepoints() const { return max_token_codepoints_; }
+  static constexpr int kBudgetMaskLimit = 16;
+  const DynamicBitset& GetCodepointLimitMask(int count) const {
+    return codepoint_limit_masks_[count];
+  }
+
+  // Derived data, rebuilt from the sorted decoded vocabulary after deserialization.
+  void BuildTokenCodepointCounts();
 
   std::string DumpMetadata() const;
   picojson::value DumpMetadataValue() const;
@@ -79,6 +89,10 @@ class TokenizerInfo::Impl {
   std::vector<int32_t> special_token_ids_;
   /*! \brief Reverse mapping: token_id -> index in sorted_decoded_vocab_. -1 if not present. */
   std::vector<int32_t> token_id_to_sorted_vocab_index_;
+  /*! \brief Number of non-continuation bytes for each index in sorted_decoded_vocab_. */
+  std::vector<int32_t> token_codepoint_counts_;
+  int32_t max_token_codepoints_ = 0;
+  std::vector<DynamicBitset> codepoint_limit_masks_;
 
   /*!
    * \brief The tokens used to detect stop tokens from the vocabulary.

@@ -163,6 +163,11 @@ class DynamicBitset {
     return *this;
   }
 
+  void OrIntersection(const DynamicBitset& a, const DynamicBitset& b) {
+    XGRAMMAR_DCHECK(buffer_size_ == a.buffer_size_ && buffer_size_ == b.buffer_size_);
+    for (int i = 0; i < buffer_size_; ++i) data_[i] |= a.data_[i] & b.data_[i];
+  }
+
   int FindFirstOne() const { return DoFindOneFrom(0); }
 
   int FindNextOne(int pos) const {

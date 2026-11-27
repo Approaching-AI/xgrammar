@@ -124,6 +124,15 @@ class CompiledGrammar::Impl {
   // state or on how much of the character budget has been consumed.
   void BuildInRuleTokenMasks();
   const DynamicBitset* GetInRuleTokenMask(const ParserState& state) const;
+  // Dense JSON boundary plan. Budget masks are shared by the tokenizer.
+  struct JsonBudgetPlan {
+    DynamicBitset interior;
+    std::vector<std::pair<int32_t, bool>> exact_candidates;
+    friend std::size_t MemorySize(const JsonBudgetPlan& plan) {
+      return MemorySize(plan.interior) + MemorySize(plan.exact_candidates);
+    }
+  };
+  const JsonBudgetPlan* GetJsonBudgetPlan(const ParserState& state) const;
 
   Grammar GetGrammar() const { return grammar; }
 
@@ -141,6 +150,7 @@ class CompiledGrammar::Impl {
  private:
   std::unordered_map<ParserState, std::size_t, StateHashForCache> in_rule_mask_indices_;
   std::vector<DynamicBitset> in_rule_masks_;
+  std::unordered_map<ParserState, JsonBudgetPlan, StateHashForCache> json_budget_plans_;
 };
 
 XGRAMMAR_MEMBER_TABLE(
