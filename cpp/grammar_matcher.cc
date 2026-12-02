@@ -1357,6 +1357,9 @@ bool GrammarMatcher::Impl::AcceptToken(int32_t token_id, bool debug_print) {
     }
   }
 
+  const bool atomic_only = std::binary_search(
+      grammar_->atomic_token_ids.begin(), grammar_->atomic_token_ids.end(), token_id
+  );
   const auto& token = tokenizer_info_.GetDecodedVocab()[token_id];
   int32_t token_char_count = 0;
   if (has_char_budget_rules_) {
@@ -1422,8 +1425,9 @@ bool GrammarMatcher::Impl::AcceptToken(int32_t token_id, bool debug_print) {
     temporary_input_bytes_.clear();
   }
   int pos = 0;
-  bool byte_path_success = true;
+  bool byte_path_success = !atomic_only;
   for (auto char_value : token) {
+    if (atomic_only) break;
     bool accepted = has_char_budget_rules_
                         ? AdvanceWithCharacterBudget(static_cast<uint8_t>(char_value), debug_print)
                         : Advance(static_cast<uint8_t>(char_value), debug_print);
@@ -1444,7 +1448,7 @@ bool GrammarMatcher::Impl::AcceptToken(int32_t token_id, bool debug_print) {
   // A token whose first bytes finish a literal before a token-level free-text region (e.g. "\n\n"
   // then any_tokens, fed "\n\n\n") is taken whole by the region from there.
   int32_t mid_token_row = 0;
-  if (!byte_path_success && !atomic_success && !has_char_budget_rules_) {
+  if (!atomic_only && !byte_path_success && !atomic_success && !has_char_budget_rules_) {
     mid_token_row = FindMidTokenExcludeEdgeRow(pos, token_id);
   }
 
@@ -2221,12 +2225,44 @@ void GrammarMatcher::Impl::FillBitmaskForStates(
   SetTokenBitmask(
       bitmask_data_ptr, tmp_accepted_bitset_, tmp_rejected_indices_, can_reach_end, false
   );
+  // Replace only the identity-sensitive bits with the explicit-token result.
+  // No speculative mutation or 256-token accept/rollback loop is needed.
+  if (!grammar_->atomic_token_ids.empty()) {
+    DynamicBitset mask(
+        tokenizer_info_.GetVocabSize(), reinterpret_cast<uint32_t*>(bitmask_data_ptr)
+    );
+    for (int id : grammar_->atomic_token_ids) {
+      if (std::find(stop_token_ids_.begin(), stop_token_ids_.end(), id) != stop_token_ids_.end())
+        continue;
+      mask.Set(id, false);
+    }
+    for (const auto& state : latest_states) {
+      if (state.rule_id == -1) continue;
+      const auto& fsm = grammar_->per_rule_fsms[state.rule_id].value().GetFsm().GetFsm();
+      for (const auto& edge : fsm.GetEdges(state.element_id)) {
+        if (!edge.IsToken()) continue;
+        auto info = fsm.GetTokenEdgeInfo(edge.GetAuxIndex());
+        for (int i = 0; i < info.Count(); ++i) {
+          int id = info.TokenIds()[i];
+          if (std::binary_search(
+                  grammar_->atomic_token_ids.begin(), grammar_->atomic_token_ids.end(), id
+              ) &&
+              std::find(stop_token_ids_.begin(), stop_token_ids_.end(), id) ==
+                  stop_token_ids_.end())
+            mask.Set(id, true);
+        }
+      }
+    }
+  }
   if (debug_print) {
     XGRAMMAR_LOG(INFO) << "Filled bitmask: " << PrintBitmask(bitmask_data_ptr, tokenizer_info_);
   }
 }
 
 std::string GrammarMatcher::Impl::FindJumpForwardString() {
+  // Text-only jump-forward cannot preserve token identity. Keep the token
+  // sampling path for opt-in atomic grammars (including their literal text).
+  if (!grammar_->atomic_token_ids.empty()) return "";
   XGRAMMAR_CHECK(!IsStopTokenAccepted())
       << "GrammarMatcher has terminated after accepting the stop token, but is trying to "
          "get the jump forward string";

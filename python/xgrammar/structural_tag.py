@@ -40,6 +40,7 @@ class JSONSchemaFormat(BaseModel):
         "glm_xml",
         "cohere_xml",
         "kimi_k3_xml",
+        "kimi_k3_string",
         "deepseek_v4_1_xml",
         "gemma",
     ] = "json"
@@ -564,6 +565,12 @@ class StructuralTag(BaseModel):
     """The type must be "structural_tag"."""
     format: Format
     """The format of the structural tag. Could be any of the structural tag formats."""
+    atomic_tokens: List[Union[int, str]] = Field(default_factory=list)
+    """Tokens accepted only by explicit positive token edges, never as text or wildcards.
+    Stop tokens retain their normal end-of-grammar semantics."""
+    atomic_token_ranges: List[Tuple[Union[int, str], Union[int, str]]] = Field(default_factory=list)
+    """Inclusive ranges with the same semantics as atomic_tokens. String endpoints
+    are resolved against the tokenizer vocabulary, not hard-coded token IDs."""
 
     @staticmethod
     def from_legacy_structural_tag(
