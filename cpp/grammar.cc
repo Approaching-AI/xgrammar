@@ -29,11 +29,19 @@ std::size_t MemorySize(const Grammar::Impl& impl) {
   /// TODO: Now, we evaluate the memory size of each rule as sizeof(Rule), which counts its
   /// string members as sizeof(std::string), with an assumption that the strings are small.
   /// This should be improved in the future.
-  return impl.rules_.size() * sizeof(Grammar::Impl::Rule) +
+  auto total = impl.rules_.size() * sizeof(Grammar::Impl::Rule) +
          impl.suffix_stop_infos_.size() * sizeof(Grammar::Impl::SuffixStopInfo) +
          MemorySize(impl.grammar_expr_data_) + MemorySize(impl.grammar_expr_indptr_) +
          MemorySize(impl.complete_fsm) + MemorySize(impl.per_rule_fsms) +
          MemorySize(impl.allow_empty_rule_ids) + MemorySize(impl.atomic_token_ids);
+  for (const auto& rule : impl.per_rule_fsms) {
+    if (!rule) continue;
+    // Fresh and compact-restored rule views alias complete_fsm. Legacy JSON
+    // restores the per-rule FSMs as independent allocations.
+    const auto& fsm = rule->GetFsm().GetFsm();
+    if (!fsm.IsNull() && fsm.ImplPtr() != impl.complete_fsm.ImplPtr()) total += MemorySize(fsm);
+  }
+  return total;
 }
 
 /******************* Grammar *******************/

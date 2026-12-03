@@ -35,9 +35,8 @@ class ThreadPool {
    * \note The pool starts the worker threads immediately upon construction.
    */
   ThreadPool(size_t num_threads = std::thread::hardware_concurrency()) {
-    // Initialize thread pool with num_threads threads
-    for (size_t i = 0; i < num_threads; ++i) {
-      workers_.emplace_back([this] {
+    workers_.reserve(num_threads);
+    auto run_worker = [this] {
         while (true) {
           std::function<void()> task;
           {
@@ -62,7 +61,15 @@ class ThreadPool {
           }
           TaskComplete();
         }
-      });
+    };
+    try {
+      for (size_t i = 0; i < num_threads; ++i) {
+        workers_.emplace_back(run_worker);
+      }
+    } catch (...) {
+      // A partially constructed vector still contains joinable std::threads.
+      Shutdown();
+      throw;
     }
   }
 
@@ -89,10 +96,8 @@ class ThreadPool {
     {
       std::unique_lock<std::mutex> lock(queue_mutex_);
       XGRAMMAR_CHECK(!shutdown_) << "Cannot submit task to stopped ThreadPool";
-      ++unfinished_task_count_;  // Increment task count
-
-      // Directly add the task without wrapping
       task_queue_.emplace([task]() { (*task)(); });
+      ++unfinished_task_count_;
     }
     queue_condition_.notify_one();
     return res;
@@ -111,10 +116,8 @@ class ThreadPool {
     {
       std::unique_lock<std::mutex> lock(queue_mutex_);
       XGRAMMAR_CHECK(!shutdown_) << "Cannot execute task in stopped ThreadPool";
-      ++unfinished_task_count_;  // Increment task count
-
-      // Directly add the task without wrapping
       task_queue_.emplace(std::bind(std::forward<F>(f), std::forward<Args>(args)...));
+      ++unfinished_task_count_;
     }
     queue_condition_.notify_one();
   }

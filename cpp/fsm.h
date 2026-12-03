@@ -618,6 +618,8 @@ class FSMWithStartEndBase {
    */
   const std::vector<int32_t>& GetEnds() const { return ends_; }
 
+  bool IsMarkedDFA() const { return is_dfa_; }
+
   /*!
    * \brief Checks if a given state is an end/accepting state.
    * \param state The state to check.
@@ -915,7 +917,15 @@ class CompactFSMWithStartEnd : public FSMWithStartEndBase<CompactFSM> {
       : FSMWithStartEndBase<CompactFSM>(fsm, start, std::move(ends)),
         edge_num_(fsm.GetNumEdges()) {}
 
+  CompactFSMWithStartEnd(
+      const CompactFSM& fsm, int start, std::vector<int32_t> ends, bool is_dfa, size_t edge_num
+  )
+      : FSMWithStartEndBase<CompactFSM>(fsm, start, std::move(ends), is_dfa),
+        edge_num_(edge_num) {}
+
   using FSMWithStartEndBase<CompactFSM>::FSMWithStartEndBase;
+
+  size_t GetStoredEdgeNum() const { return edge_num_; }
 
   /*!
    * \brief Convert the FSMWithStartEnd to a string. Only considers the nodes approachable from the

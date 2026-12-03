@@ -96,6 +96,9 @@ class GrammarMatcher {
    */
   bool AcceptToken(int32_t token_id, bool debug_print = false);
 
+  /*! \brief Install Kimi K3 XTML field constraints on an unused matcher. */
+  bool ConfigureKimiK3Arguments(const std::string& metadata);
+
   /*!
    * \brief Accept a string and update the state of the matcher. The whole string is considered
    * as one step in rollback. It is used to complement the functionality of AcceptToken, and

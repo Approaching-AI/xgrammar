@@ -26,6 +26,7 @@
 #include "compiled_grammar_impl.h"
 #include "earley_parser.h"
 #include "grammar_impl.h"
+#include "kimi_k3_arguments.h"
 #include "support/dynamic_bitset.h"
 #include "support/encoding.h"
 #include "support/int_set.h"
@@ -189,7 +190,14 @@ int32_t* CheckAndGetBitmaskPtr(const DLTensor& token_bitmask, int vocab_size, in
       token_bitmask.device.device_type == kDLROCMHost
   ) << "The provided bitmask's device is not valid: should be CPU";
 
-  return reinterpret_cast<int32_t*>(token_bitmask.data) + index * buffer_size;
+  const auto* strides = token_bitmask.strides;
+  XGRAMMAR_CHECK(strides == nullptr ||
+                 (strides[token_bitmask.ndim - 1] == 1 &&
+                  (token_bitmask.ndim == 1 || strides[0] >= buffer_size)))
+      << "The token bitmask rows must be contiguous and non-overlapping";
+  auto* base = static_cast<uint8_t*>(token_bitmask.data) + token_bitmask.byte_offset;
+  return reinterpret_cast<int32_t*>(base) +
+         static_cast<int64_t>(index) * (strides && token_bitmask.ndim == 2 ? strides[0] : buffer_size);
 }
 
 void _DebugGetMaskedTokensFromBitmask(
@@ -512,6 +520,20 @@ class GrammarMatcher::Impl : public EarleyParser {
 
   bool AcceptToken(int32_t token_id, bool debug_print = false);
 
+  bool ConfigureKimiK3Arguments(const std::string& metadata) {
+    if (kimi_k3_arguments_ || !token_length_history.empty()) return false;
+    kimi_k3_arguments_ = KimiK3Arguments::Create(metadata, tokenizer_info_);
+    return static_cast<bool>(kimi_k3_arguments_);
+  }
+
+  std::shared_ptr<Impl> Fork() const {
+    auto fork = std::make_shared<Impl>(*this);
+    if (kimi_k3_arguments_) {
+      fork->kimi_k3_arguments_ = std::make_shared<KimiK3Arguments>(*kimi_k3_arguments_);
+    }
+    return fork;
+  }
+
   bool AcceptString(const std::string& input_str, bool debug_print = false);
 
   bool FillNextTokenBitmask(DLTensor* next_token_bitmask, int index, bool debug_print = false);
@@ -528,6 +550,7 @@ class GrammarMatcher::Impl : public EarleyParser {
 
   void Reset() {
     token_length_history.clear();
+    if (kimi_k3_arguments_) kimi_k3_arguments_->Reset();
     current_token_index_ = -1;
     budget_enforce_pending_ = false;
     budget_force_close_pending_ = false;
@@ -722,6 +745,8 @@ class GrammarMatcher::Impl : public EarleyParser {
   std::optional<float> default_temperature_;
   mutable bool has_warned_temperature_conflict_ = false;
   std::deque<int> token_length_history;
+  std::shared_ptr<KimiK3Arguments> kimi_k3_arguments_;
+  bool AcceptTokenImpl(int32_t token_id, bool debug_print);
 
   /*! \brief Set by the last mask computation when an exhausted budget could be enforced: the
    * next accept commits the same state transition used to compute that mask. */
@@ -809,7 +834,6 @@ class BatchGrammarMatcher::Impl {
   );
 
  private:
-  std::optional<ThreadPool> thread_pool_ = std::nullopt;
   int32_t max_threads_ = 1;
 };
 
@@ -1259,6 +1283,22 @@ std::optional<float> GrammarMatcher::Impl::GetTemperature() const {
 
 // TODO(yixin): Polish verbose logging
 bool GrammarMatcher::Impl::AcceptToken(int32_t token_id, bool debug_print) {
+  if (!kimi_k3_arguments_ || token_id < 0 || token_id >= tokenizer_info_.GetVocabSize()) {
+    return AcceptTokenImpl(token_id, debug_print);
+  }
+  const auto& vocab = tokenizer_info_.GetDecodedVocab();
+  auto next = kimi_k3_arguments_->Next(
+      token_id, static_cast<size_t>(token_id) < vocab.size() ? std::string_view(vocab[token_id])
+                                                            : std::string_view()
+  );
+  if (!next) return false;
+  kimi_k3_arguments_->PrepareCommit(*next);
+  if (!AcceptTokenImpl(token_id, debug_print)) return false;
+  kimi_k3_arguments_->Commit(token_length_history.size(), *next);
+  return true;
+}
+
+bool GrammarMatcher::Impl::AcceptTokenImpl(int32_t token_id, bool debug_print) {
   if (IsStopTokenAccepted()) {
     XGRAMMAR_LOG(WARNING) << "The matcher has terminated after accepting the stop token, but is "
                           << "trying to accept new token with id " << token_id << ".";
@@ -1602,6 +1642,7 @@ bool GrammarMatcher::Impl::AcceptToken(int32_t token_id, bool debug_print) {
 }
 
 bool GrammarMatcher::Impl::AcceptString(const std::string& input_str, bool debug_print) {
+  if (kimi_k3_arguments_) return false;
   if (IsStopTokenAccepted()) {
     XGRAMMAR_LOG(WARNING) << "The matcher has terminated after accepting the stop token, but is "
                           << "trying to accept new string \"" << EscapeString(input_str) << "\".";
@@ -2254,6 +2295,11 @@ void GrammarMatcher::Impl::FillBitmaskForStates(
       }
     }
   }
+  if (kimi_k3_arguments_) {
+    kimi_k3_arguments_->FilterMask(
+        reinterpret_cast<uint32_t*>(bitmask_data_ptr), GetBitmaskSize(tokenizer_info_.GetVocabSize())
+    );
+  }
   if (debug_print) {
     XGRAMMAR_LOG(INFO) << "Filled bitmask: " << PrintBitmask(bitmask_data_ptr, tokenizer_info_);
   }
@@ -2262,7 +2308,7 @@ void GrammarMatcher::Impl::FillBitmaskForStates(
 std::string GrammarMatcher::Impl::FindJumpForwardString() {
   // Text-only jump-forward cannot preserve token identity. Keep the token
   // sampling path for opt-in atomic grammars (including their literal text).
-  if (!grammar_->atomic_token_ids.empty()) return "";
+  if (kimi_k3_arguments_ || !grammar_->atomic_token_ids.empty()) return "";
   XGRAMMAR_CHECK(!IsStopTokenAccepted())
       << "GrammarMatcher has terminated after accepting the stop token, but is trying to "
          "get the jump forward string";
@@ -2425,6 +2471,7 @@ void GrammarMatcher::Impl::Rollback(int num_tokens) {
     }
     --num_tokens;
   }
+  if (kimi_k3_arguments_) kimi_k3_arguments_->Rollback(token_length_history.size());
   budget_enforce_pending_ = false;
   budget_force_close_pending_ = false;
   char_budget_relaxed_ = false;
@@ -2799,12 +2846,7 @@ void BatchGrammarMatcher::Impl::BatchFillNextTokenBitmask(
   XGRAMMAR_CHECK(!indices.has_value() || indices->size() == matchers->size())
       << "The size of indices (" << (indices.has_value() ? indices->size() : 0)
       << ") should be the same as the size of matchers (" << matchers->size() << ").";
-  // Initialize the thread pool if needed. It should be initialized each time,
-  // because ThreadPool cannot be reused after Join().
-  if (max_threads_ > 1) {
-    thread_pool_.emplace(max_threads_);
-  }
-  if (!thread_pool_.has_value()) {
+  if (max_threads_ <= 1) {
     for (int i = 0; i < static_cast<int32_t>(matchers->size()); i++) {
       auto& matcher = (*matchers)[i];
       int index = indices.has_value() ? (*indices)[i] : i;
@@ -2822,10 +2864,12 @@ void BatchGrammarMatcher::Impl::BatchFillNextTokenBitmask(
           << ") for batch_id " << batch_id << ".";
       matcher->FillNextTokenBitmask(next_token_bitmask, index, debug_print);
     };
+    // Keep the pool inside this call so its captures outlive submitted tasks.
+    ThreadPool thread_pool(max_threads_);
     for (int i = 0; i < static_cast<int32_t>(matchers->size()); i++) {
-      thread_pool_->Execute([fill_next_token_mask, i]() { fill_next_token_mask(i); });
+      thread_pool.Execute([fill_next_token_mask, i]() { fill_next_token_mask(i); });
     }
-    thread_pool_->Join();
+    thread_pool.Join();
   }
 }
 
@@ -3026,8 +3070,12 @@ bool GrammarMatcher::IsCompleted() const { return pimpl_->IsCompleted(); }
 
 void GrammarMatcher::Reset() { pimpl_->Reset(); }
 
+bool GrammarMatcher::ConfigureKimiK3Arguments(const std::string& metadata) {
+  return pimpl_->ConfigureKimiK3Arguments(metadata);
+}
+
 GrammarMatcher GrammarMatcher::Fork() const {
-  return GrammarMatcher(std::make_shared<Impl>(*pimpl_));
+  return GrammarMatcher(pimpl_->Fork());
 }
 
 int GrammarMatcher::GetMaxRollbackTokens() const { return pimpl_->GetMaxRollbackTokens(); }

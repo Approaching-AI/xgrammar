@@ -16,6 +16,16 @@ from .structural_tag import StructuralTag
 from .tokenizer_info import TokenizerInfo
 
 
+_DESERIALIZE_JSON_BYTES = getattr(
+    getattr(_core, "CompiledGrammar", None), "deserialize_json_bytes", None
+)
+_SERIALIZE_COMPACT = getattr(_core, "serialize_compiled_compact", None)
+_DESERIALIZE_COMPACT = getattr(_core, "deserialize_compiled_compact", None)
+for _native in (_DESERIALIZE_JSON_BYTES, _SERIALIZE_COMPACT, _DESERIALIZE_COMPACT):
+    if _native is not None and hasattr(_native, "release_gil"):
+        _native.release_gil = True
+
+
 class CompiledGrammar(XGRObject):
     """This is the primary object to store compiled grammar.
 
@@ -59,8 +69,30 @@ class CompiledGrammar(XGRObject):
         """
         return str(self._handle.serialize_json())
 
+    supports_json_bytes = _DESERIALIZE_JSON_BYTES is not None
+    supports_compact_artifact = _SERIALIZE_COMPACT is not None and _DESERIALIZE_COMPACT is not None
+
+    def serialize_compact(self, max_bytes: int) -> bytes:
+        """Return a private eager IPC blob, or empty bytes if it cannot fit."""
+        if not self.supports_compact_artifact:
+            raise NotImplementedError("Compact grammar artifacts are not available")
+        return _SERIALIZE_COMPACT(self._handle, max_bytes)
+
     @staticmethod
-    def deserialize_json(json_str: str, tokenizer_info: TokenizerInfo) -> "CompiledGrammar":
+    def deserialize_compact(
+        blob: bytes, tokenizer_info: TokenizerInfo, max_mask_bytes: int
+    ) -> "CompiledGrammar":
+        """Restore a versioned IPC blob with a bounded expanded size."""
+        if not CompiledGrammar.supports_compact_artifact:
+            raise NotImplementedError("Compact grammar artifacts are not available")
+        return CompiledGrammar._create_from_handle(
+            _DESERIALIZE_COMPACT(blob, tokenizer_info._handle, max_mask_bytes)
+        )
+
+    @staticmethod
+    def deserialize_json(
+        json_str: Union[str, bytes], tokenizer_info: TokenizerInfo
+    ) -> "CompiledGrammar":
         """Deserialize the compiled grammar from a JSON string and associate it with the specified
         tokenizer info.
 
@@ -71,7 +103,7 @@ class CompiledGrammar(XGRObject):
 
         Parameters
         ----------
-        json_str : str
+        json_str : str or bytes
             The JSON string.
 
         tokenizer_info : TokenizerInfo
@@ -92,6 +124,12 @@ class CompiledGrammar(XGRObject):
         DeserializeVersionError
             When the __VERSION__ field in the JSON string is not the same as the current version.
         """
+        if isinstance(json_str, bytes):
+            if _DESERIALIZE_JSON_BYTES is not None:
+                return CompiledGrammar._create_from_handle(
+                    _DESERIALIZE_JSON_BYTES(json_str, tokenizer_info._handle)
+                )
+            json_str = json_str.decode("utf-8")
         return CompiledGrammar._create_from_handle(
             _core.CompiledGrammar.deserialize_json(json_str, tokenizer_info._handle)
         )

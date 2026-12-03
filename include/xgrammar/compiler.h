@@ -14,6 +14,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -42,6 +43,14 @@ class CompiledGrammar {
   /*! \brief Deserialize a compiled grammar from a JSON string and tokenizer info. */
   static std::variant<CompiledGrammar, SerializationError> DeserializeJSON(
       const std::string& json_string, const TokenizerInfo& tokenizer_info
+  );
+
+  /*! \brief Private, versioned IPC format for eager artifacts. */
+  std::string SerializeCompact(size_t max_bytes) const;
+
+  /*! \brief Restore an eager artifact under the supplied expanded storage limit. */
+  static std::variant<CompiledGrammar, SerializationError> DeserializeCompact(
+      std::string_view input, const TokenizerInfo& tokenizer_info, size_t max_mask_bytes
   );
 
   XGRAMMAR_DEFINE_PIMPL_METHODS(CompiledGrammar);
