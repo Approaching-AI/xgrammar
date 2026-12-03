@@ -2287,6 +2287,28 @@ class RepetitionRangeExpanderImpl : public GrammarMutator {
     return *has_lazy_rules_;
   }
 
+  /*!
+   * \brief Whether moving the star after a large required prefix is only a language rewrite.
+   *
+   * Keep the existing order if rule boundaries or the chosen derivation can be observable.
+   * Check the whole grammar because an enclosing or referenced rule can carry these attributes.
+   */
+  bool CanMoveUnboundedTail() {
+    if (!can_move_unbounded_tail_.has_value()) {
+      can_move_unbounded_tail_ = true;
+      for (int32_t i = 0; i < base_grammar_->NumRules(); ++i) {
+        const auto& rule = base_grammar_->GetRule(i);
+        if (rule.is_lazy || !rule.capture_name.empty() || rule.max_tokens >= 0 ||
+            rule.max_chars >= 0 || rule.temperature.has_value() ||
+            rule.lookahead_assertion_id >= 0 || base_grammar_->GetSuffixStopInfo(i) != nullptr) {
+          can_move_unbounded_tail_ = false;
+          break;
+        }
+      }
+    }
+    return *can_move_unbounded_tail_;
+  }
+
   /*! \brief The first byte of the sequence element after the repetition being visited, if known. */
   std::optional<uint8_t> follow_byte_;
 
@@ -2298,6 +2320,9 @@ class RepetitionRangeExpanderImpl : public GrammarMutator {
 
   /*! \brief Cache of HasLazyRules. */
   std::optional<bool> has_lazy_rules_;
+
+  /*! \brief Cache of CanMoveUnboundedTail for the current grammar. */
+  std::optional<bool> can_move_unbounded_tail_;
 
   /*!
    * \brief Memoization of expanded repetitions, mapping (content of the repeated expr, lower,
@@ -2541,9 +2566,10 @@ int32_t RepetitionRangeExpanderImpl::ExpandRepetitionRange(
   const auto repeat_name = cur_rule_name + "_repeat_1";
   XGRAMMAR_DCHECK(lower >= kUnzipThreshold && upper >= lower);
 
-  // If we have infinite repetition part, add it to the sequence.
-  if (infinite_repetition_id.has_value()) {
-    repeated_sequence.push_back(infinite_repetition_id.value());
+  const bool move_unbounded_tail =
+      infinite_repetition_id.has_value() && CanMoveUnboundedTail();
+  if (infinite_repetition_id.has_value() && !move_unbounded_tail) {
+    repeated_sequence.push_back(*infinite_repetition_id);
   }
 
   // The repetition body.
@@ -2564,6 +2590,12 @@ int32_t RepetitionRangeExpanderImpl::ExpandRepetitionRange(
   // Add the last threshold grammar_expr_id to the sequence.
   for (int i = 0; i < kUnzipThreshold; ++i) {
     repeated_sequence.push_back(grammar_expr_id);
+  }
+
+  // A leading star keeps competing required-prefix states alive even after
+  // the minimum is met. Finish the required part before entering this tail.
+  if (move_unbounded_tail) {
+    repeated_sequence.push_back(*infinite_repetition_id);
   }
 
   // Add the sequence to choices.
