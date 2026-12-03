@@ -479,11 +479,54 @@ class GrammarMatcher(XGRObject):
         return self._handle._debug_print_internal_state()
 
 
+_BATCH_TRAVERSE_LINEAR = getattr(_core.BatchGrammarMatcher, "batch_traverse_linear_chain", None)
+if _BATCH_TRAVERSE_LINEAR is not None and hasattr(_BATCH_TRAVERSE_LINEAR, "release_gil"):
+    _BATCH_TRAVERSE_LINEAR.release_gil = True
+
+
 class BatchGrammarMatcher(XGRObject):
     """A batch version of GrammarMatcher that can fill the next token bitmask for multiple
     matchers in parallel. It utilizes multiple threads to speed up the computation. It is
     especially useful when the batch size is large.
     """
+
+    supports_linear_chain = _BATCH_TRAVERSE_LINEAR is not None
+
+    @staticmethod
+    def batch_traverse_linear_chain(
+        matchers, templates, guards, draft_tokens, bitmask, vocab_size, measure=False
+    ):
+        """Write speculative masks in place. Return elapsed nanoseconds or -1 for skipped rows.
+
+        Matchers must be independent and must not be used concurrently. A template
+        may stand in for a matcher only when non-guard tokens leave its mask
+        invariant for the entire proposal. Skipped rows are left untouched.
+        """
+        from tvm_ffi import from_dlpack
+
+        if _BATCH_TRAVERSE_LINEAR is None:
+            raise RuntimeError("The XGrammar native linear-chain binding is not installed")
+        # Outer-FSM templates are shared by many requests in the same phase.
+        # Export each distinct row once while keeping all source tensors alive.
+        exported = {}
+        native_templates = []
+        for template in templates:
+            if template is None:
+                native_templates.append(None)
+                continue
+            key = id(template)
+            if key not in exported:
+                exported[key] = from_dlpack(template)
+            native_templates.append(exported[key])
+        return _BATCH_TRAVERSE_LINEAR(
+            [m._handle if m is not None else None for m in matchers],
+            native_templates,
+            guards,
+            draft_tokens,
+            bitmask,
+            vocab_size,
+            measure,
+        )
 
     def __init__(self, max_threads: Union[int, Literal["auto"]] = "auto") -> None:
         """Construct the batch grammar matcher.

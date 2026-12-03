@@ -12,7 +12,10 @@
 #include <xgrammar/xgrammar.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include <optional>
 #include <string>
 #include <variant>
@@ -39,6 +42,44 @@ namespace xgrammar {
 static std::string BytesToString(const tvm::ffi::Bytes& bytes) {
   std::string result(bytes.data(), bytes.size());
   return result;
+}
+
+// Retain the strict UTF-8 check previously performed by Python bytes.decode()
+// without building a Python Unicode object or trusting JSON string bytes.
+static bool IsValidUTF8(const tvm::ffi::Bytes& bytes) {
+  const auto* data = reinterpret_cast<const uint8_t*>(bytes.data());
+  const size_t size = bytes.size();
+  for (size_t i = 0; i < size;) {
+    const uint8_t head = data[i++];
+    if (head < 0x80) continue;
+    if (head < 0xc2 || head > 0xf4) return false;
+    const size_t continuation = head < 0xe0 ? 1 : (head < 0xf0 ? 2 : 3);
+    if (size - i < continuation) return false;
+    const uint8_t second = data[i];
+    if ((head == 0xe0 && second < 0xa0) || (head == 0xed && second >= 0xa0) ||
+        (head == 0xf0 && second < 0x90) || (head == 0xf4 && second >= 0x90)) {
+      return false;
+    }
+    for (size_t j = 0; j < continuation; ++j) {
+      if ((data[i++] & 0xc0) != 0x80) return false;
+    }
+  }
+  return true;
+}
+
+static int64_t TensorStride(const DLTensor* t, int axis) {
+  if (t->strides != nullptr) return t->strides[axis];
+  return axis == t->ndim - 1 ? 1 : t->shape[axis + 1];
+}
+
+template <typename T>
+static T* TensorData(DLTensor* t) {
+  return reinterpret_cast<T*>(static_cast<uint8_t*>(t->data) + t->byte_offset);
+}
+
+static bool IsCpuInteger(const DLTensor* t, int dims, int bits) {
+  return t->device.device_type == kDLCPU && t->ndim == dims && t->dtype.code == kDLInt &&
+         t->dtype.bits == bits && t->dtype.lanes == 1 && TensorStride(t, dims - 1) == 1;
 }
 
 // Convert ffi::Array<ffi::Any> to vector<string>; each element can be str or bytes (like
@@ -251,6 +292,127 @@ class BatchGrammarMatcherObj : public ffi::Object {
   );
 };
 
+// One native traversal for independent requests. A template-only row is a
+// guarded, constant-state fast path for an outer grammar owned by the caller.
+// The caller must exclude all tokens that can change that state's mask. Those
+// proposals are left entirely untouched and use the original traversal.
+static ffi::Array<int64_t> BatchTraverseLinearChain(
+    ffi::Array<ffi::Any> matchers,
+    ffi::Array<ffi::Any> templates,
+    ffi::Array<ffi::Array<int64_t>> guards,
+    ffi::AnyView draft_tokens,
+    ffi::AnyView bitmask,
+    int64_t vocab_size,
+    bool measure
+) {
+  DLTensor* draft = draft_tokens.cast<DLTensor*>();
+  DLTensor* mask = bitmask.cast<DLTensor*>();
+  if ((!IsCpuInteger(draft, 2, 64) && !IsCpuInteger(draft, 2, 32)) ||
+      !IsCpuInteger(mask, 2, 32) || vocab_size <= 0 ||
+      vocab_size > std::numeric_limits<int32_t>::max()) {
+    TVM_FFI_THROW(ValueError) << "Expected CPU integer draft tokens and bitmask";
+  }
+  const int64_t batch = draft->shape[0], width = draft->shape[1];
+  const int64_t words = (vocab_size + 31) / 32;
+  if (width <= 0 || batch < 0 || batch > std::numeric_limits<int>::max() / width ||
+      mask->shape[0] != batch * width || mask->shape[1] != words ||
+      TensorStride(draft, 0) < width || TensorStride(mask, 0) < words ||
+      static_cast<int64_t>(matchers.size()) != batch || matchers.size() != templates.size() ||
+      matchers.size() != guards.size()) {
+    TVM_FFI_THROW(ValueError) << "Invalid linear draft batch shape or stride";
+  }
+  const auto token = [&](int64_t row, int64_t column) -> int64_t {
+    const int64_t offset = row * TensorStride(draft, 0) + column;
+    return draft->dtype.bits == 64 ? TensorData<int64_t>(draft)[offset]
+                                  : TensorData<int32_t>(draft)[offset];
+  };
+  const auto mask_row = [&](int64_t row) {
+    return TensorData<uint32_t>(mask) + row * TensorStride(mask, 0);
+  };
+  ffi::Array<int64_t> times;
+  using Clock = std::chrono::steady_clock;
+  for (int64_t i = 0; i < batch; ++i) {
+    ffi::AnyView matcher_ref = matchers[i], template_ref = templates[i];
+    if (matcher_ref == nullptr && template_ref == nullptr) {
+      times.push_back(-1);
+      continue;
+    }
+    if (matcher_ref != nullptr && template_ref != nullptr) {
+      TVM_FFI_THROW(ValueError) << "A request cannot use both a matcher and a static template";
+    }
+    const auto boundary = guards[i];
+    bool eligible = true;
+    for (int64_t column = 1; column < width && eligible; ++column) {
+      const int64_t t = token(i, column);
+      // Negative draft IDs use the caller's existing validation path.
+      eligible = t >= 0;
+      if (template_ref != nullptr) {
+        for (int64_t special : boundary) {
+          if (t == special) {
+            eligible = false;
+            break;
+          }
+        }
+      }
+    }
+    if (!eligible) {
+      times.push_back(-1);
+      continue;
+    }
+    int64_t first_row = i * width;
+    const auto start = measure ? Clock::now() : Clock::time_point{};
+    if (template_ref != nullptr) {
+      DLTensor* tmpl = template_ref.cast<DLTensor*>();
+      if (!IsCpuInteger(tmpl, 1, 32) || tmpl->shape[0] != words) {
+        TVM_FFI_THROW(ValueError) << "Invalid constant grammar mask template";
+      }
+      const auto* src = TensorData<uint32_t>(tmpl);
+      for (int64_t column = 0; column < width; ++column) {
+        if (column > 0) {
+          const int64_t t = token(i, column);
+          if (t >= vocab_size || (src[t / 32] & (uint32_t{1} << (t % 32))) == 0) break;
+        }
+        std::memcpy(mask_row(first_row + column), src, words * sizeof(uint32_t));
+      }
+    } else {
+      // GrammarMatcher is a shared C++ handle, just as in the existing batch
+      // matcher APIs. Do not fork or allocate another mutable matcher state.
+      GrammarMatcher matcher = matcher_ref.cast<ffi::ObjectRef>().as<GrammarMatcherObj>()->value;
+      const int max_rollback = matcher.GetMaxRollbackTokens();
+      if (max_rollback >= 0 && max_rollback < width - 1) {
+        times.push_back(-1);
+        continue;
+      }
+      int accepted = 0;
+      try {
+        if (!matcher.IsTerminated()) {
+          matcher.FillNextTokenBitmask(mask, static_cast<int>(first_row));
+          for (int64_t column = 1; column < width; ++column) {
+            const int64_t t = token(i, column);
+            uint32_t* parent = mask_row(first_row + column - 1);
+            if (t >= vocab_size || (parent[t / 32] & (uint32_t{1} << (t % 32))) == 0) break;
+            if (!matcher.AcceptToken(static_cast<int32_t>(t))) {
+              parent[t / 32] &= ~(uint32_t{1} << (t % 32));
+              break;
+            }
+            ++accepted;
+            if (matcher.IsTerminated()) break;
+            matcher.FillNextTokenBitmask(mask, static_cast<int>(first_row + column));
+          }
+        }
+      } catch (...) {
+        if (accepted) matcher.Rollback(accepted);
+        throw;
+      }
+      if (accepted) matcher.Rollback(accepted);
+    }
+    times.push_back(measure ? std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start)
+                                 .count()
+                            : 0);
+  }
+  return times;
+}
+
 // ----- Registration: ObjectDef -----
 // Custom constructors are handled via lambda wrappers below; TVM-FFI uses refl::init<Args...>()
 // and we need to bridge FFI types to xgrammar types in those lambdas.
@@ -459,6 +621,17 @@ TVM_FFI_STATIC_INIT_BLOCK() {
             CompiledGrammar_DeserializeJSON(json_string, tokenizer_info);
         return ffi::ObjectRef(ffi::make_object<CompiledGrammarObj>(std::move(compiled_grammar)));
         XGRAMMAR_FFI_TRY_END();
+      })
+      .def_static("deserialize_json_bytes", [](ffi::Bytes json_bytes, O tokenizer_ref) {
+        XGRAMMAR_FFI_TRY_BEGIN();
+        if (!IsValidUTF8(json_bytes)) {
+          TVM_FFI_THROW(ValueError) << "Compiled grammar JSON must be valid UTF-8";
+        }
+        const TokenizerInfo& tokenizer_info = tokenizer_ref.as<TokenizerInfoObj>()->value;
+        CompiledGrammar compiled_grammar =
+            CompiledGrammar_DeserializeJSON(BytesToString(json_bytes), tokenizer_info);
+        return ffi::ObjectRef(ffi::make_object<CompiledGrammarObj>(std::move(compiled_grammar)));
+        XGRAMMAR_FFI_TRY_END();
       });
 
   // GrammarCompiler: init(tokenizer_info, max_threads, cache_enabled, max_memory_bytes)
@@ -537,6 +710,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   // BatchGrammarMatcher: init(max_threads)
   refl::ObjectDef<BatchGrammarMatcherObj>()
       .def(refl::init<ffi::AnyView>())
+      .def_static("batch_traverse_linear_chain", BatchTraverseLinearChain)
       .def(
           "batch_fill_next_token_bitmask",
           [](BatchGrammarMatcherObj* o,

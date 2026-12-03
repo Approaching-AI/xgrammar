@@ -15,6 +15,10 @@ from .grammar import (
 from .structural_tag import StructuralTag
 from .tokenizer_info import TokenizerInfo
 
+_DESERIALIZE_JSON_BYTES = getattr(_core.CompiledGrammar, "deserialize_json_bytes", None)
+if _DESERIALIZE_JSON_BYTES is not None and hasattr(_DESERIALIZE_JSON_BYTES, "release_gil"):
+    _DESERIALIZE_JSON_BYTES.release_gil = True
+
 
 class CompiledGrammar(XGRObject):
     """This is the primary object to store compiled grammar.
@@ -59,8 +63,12 @@ class CompiledGrammar(XGRObject):
         """
         return self._handle.serialize_json()
 
+    supports_json_bytes = _DESERIALIZE_JSON_BYTES is not None
+
     @staticmethod
-    def deserialize_json(json_str: str, tokenizer_info: TokenizerInfo) -> "CompiledGrammar":
+    def deserialize_json(
+        json_str: Union[str, bytes], tokenizer_info: TokenizerInfo
+    ) -> "CompiledGrammar":
         """Deserialize the compiled grammar from a JSON string and associate it with the specified
         tokenizer info.
 
@@ -71,8 +79,8 @@ class CompiledGrammar(XGRObject):
 
         Parameters
         ----------
-        json_str : str
-            The JSON string.
+        json_str : str or bytes
+            The JSON string or its UTF-8 encoding.
 
         tokenizer_info : TokenizerInfo
             The tokenizer info.
@@ -92,6 +100,12 @@ class CompiledGrammar(XGRObject):
         DeserializeVersionError
             When the __VERSION__ field in the JSON string is not the same as the current version.
         """
+        if isinstance(json_str, bytes):
+            if CompiledGrammar.supports_json_bytes:
+                return CompiledGrammar._create_from_handle(
+                    _DESERIALIZE_JSON_BYTES(json_str, tokenizer_info._handle)
+                )
+            json_str = json_str.decode()
         return CompiledGrammar._create_from_handle(
             _core.CompiledGrammar.deserialize_json(json_str, tokenizer_info._handle)
         )
