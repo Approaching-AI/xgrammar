@@ -1,3 +1,5 @@
+import json
+
 import pytest
 import torch
 
@@ -45,3 +47,68 @@ def test_native_chain_partial_matcher_template_and_fallback():
     matcher.rollback(3)
     assert torch.equal(out[:4], expected)
     assert matcher.accept_token(0)
+
+
+@pytest.mark.parametrize("allow_extra", [False, True])
+def test_kimi_arguments_native_state_fork_and_batch_rollback(allow_extra):
+    call, name_end, header_end, arg, key_end, value_end, call_end, tools_end = range(8)
+    name, a, ab, b, ab_duplicate, unknown, stop = range(8, 15)
+    tokenizer = xgr.TokenizerInfo(
+        list("CNHAKVRT") + ["tool", "a", "ab", "b", "ab", "x", "</s>"],
+        stop_token_ids=[stop],
+    )
+    ctx = xgr.GrammarCompiler(tokenizer).compile_grammar("root ::= [a-zA-Z]*")
+    matcher = xgr.GrammarMatcher(ctx)
+    metadata = dict(
+        body_only=True,
+        fields={"tool": {"fields": {"a": True, "ab": True}, "allow_extra": allow_extra}},
+        call_open=[call], call_key_end=name_end, header_end=header_end,
+        argument_open=[arg], argument_key_ends=[key_end], argument_close=[value_end],
+        call_close=[call_end], tools_close=[tools_end],
+    )
+    oversized = {**metadata, "fields": {"tool": {"fields": {str(i): True for i in range(65)}, "allow_extra": False}}}
+    assert not matcher.configure_kimi_k3_arguments(json.dumps(oversized).encode())
+    assert not matcher.configure_kimi_k3_arguments(b"\xff")
+    assert matcher.configure_kimi_k3_arguments(json.dumps(metadata).encode())
+
+    def accept(target, *tokens):
+        for token in tokens:
+            assert target.accept_token(token), token
+
+    def allowed(target):
+        row = xgr.allocate_token_bitmask(1, 15)
+        target.fill_next_token_bitmask(row)
+        return {i for i in range(15) if int(row[0, 0]) & (1 << i)}
+
+    accept(matcher, call, name, name_end, header_end, arg, a, key_end, value_end)
+    assert call_end not in allowed(matcher)
+    assert not matcher.accept_token(call_end)
+    accept(matcher, arg)
+    before = allowed(matcher)
+    assert {ab, ab_duplicate} <= before
+    assert (unknown in before) == allow_extra
+    other = matcher.fork()
+    accept(other, a)
+    assert key_end not in allowed(other)
+    assert not other.accept_token(key_end)
+    assert b in allowed(other)
+
+    proposal = torch.tensor([[arg, ab_duplicate, key_end, value_end]])
+    # Native must fill the view, including its nonzero starting offset and
+    # padded row stride, leaving the adjacent words untouched.
+    storage = torch.full((4, 3), -1, dtype=torch.int32)
+    mask = storage[:, 1:2]
+    times = xgr.BatchGrammarMatcher.batch_traverse_linear_chain(
+        [matcher], [None], [[]], proposal, mask, 15
+    )
+    assert times[0] >= 0
+    assert all(int(mask[0, 0]) & (1 << i) for i in before)
+    assert int(mask[3, 0]) & (1 << call_end)
+    assert (storage[:, [0, 2]] == -1).all()
+    assert allowed(matcher) == before
+    assert key_end not in allowed(other)
+    accept(matcher, ab, key_end, value_end, call_end)
+    matcher.reset()
+    assert not matcher.accept_string("CtoolNH")
+    accept(matcher, call, name, name_end, header_end)
+    assert call_end not in allowed(matcher)

@@ -78,7 +78,9 @@ static T* TensorData(DLTensor* t) {
 }
 
 static bool IsCpuInteger(const DLTensor* t, int dims, int bits) {
-  return t->device.device_type == kDLCPU && t->ndim == dims && t->dtype.code == kDLInt &&
+  auto device = t->device.device_type;
+  return (device == kDLCPU || device == kDLCUDAHost || device == kDLROCMHost) &&
+         t->ndim == dims && t->dtype.code == kDLInt &&
          t->dtype.bits == bits && t->dtype.lanes == 1 && TensorStride(t, dims - 1) == 1;
 }
 
@@ -786,6 +788,10 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   // max_rollback_tokens)
   refl::ObjectDef<GrammarMatcherObj>()
       .def(refl::init<O, ffi::AnyView, bool, int64_t>())
+      .def_static("configure_kimi_k3_arguments", [](O matcher, ffi::Bytes metadata) {
+        auto handle = matcher.as<GrammarMatcherObj>()->value;
+        return IsValidUTF8(metadata) && handle.ConfigureKimiK3Arguments(BytesToString(metadata));
+      })
       .def(
           "accept_token",
           [](GrammarMatcherObj* o, int64_t token_id, bool debug_print) {

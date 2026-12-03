@@ -79,6 +79,11 @@ class GrammarMatcher {
       int max_rollback_tokens = -1
   );
 
+  /*! \brief Install Kimi K3 XTML field constraints on an unused matcher.
+   *  Returns false for unsupported metadata without changing the matcher.
+   */
+  bool ConfigureKimiK3Arguments(const std::string& metadata);
+
   /*!
    * \brief Accept one token and update the state of the matcher.
    * \param token_id The id of the token to accept.

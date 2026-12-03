@@ -188,6 +188,11 @@ def apply_token_bitmask_inplace(
         )
 
 
+_CONFIGURE_KIMI_K3_ARGUMENTS = getattr(_core.GrammarMatcher, "configure_kimi_k3_arguments", None)
+if _CONFIGURE_KIMI_K3_ARGUMENTS is not None and hasattr(_CONFIGURE_KIMI_K3_ARGUMENTS, "release_gil"):
+    _CONFIGURE_KIMI_K3_ARGUMENTS.release_gil = True
+
+
 class GrammarMatcher(XGRObject):
     """Match the output of the LLM to the specified grammar, then generate the mask for the next
     token. This is the core class in the grammar-guided generation.
@@ -255,6 +260,15 @@ class GrammarMatcher(XGRObject):
                 terminate_without_stop_token,
                 max_rollback_tokens,
             )
+        )
+
+    supports_kimi_k3_arguments = _CONFIGURE_KIMI_K3_ARGUMENTS is not None
+
+    def configure_kimi_k3_arguments(self, metadata: bytes) -> bool:
+        """Install serialized XTML field metadata on a fresh matcher, if supported."""
+        return bool(
+            _CONFIGURE_KIMI_K3_ARGUMENTS is not None
+            and _CONFIGURE_KIMI_K3_ARGUMENTS(self._handle, metadata)
         )
 
     def accept_token(self, token_id: int, *, debug_print: bool = False) -> bool:
