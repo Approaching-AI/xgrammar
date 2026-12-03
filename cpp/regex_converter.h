@@ -16,6 +16,16 @@ namespace xgrammar {
  */
 std::string RegexToEBNF(const std::string& regex, bool with_rule_name = true);
 
+/*!
+ * \brief Convert a raw JSON Schema pattern to a substring-matching EBNF expression.
+ * Anchors at each top-level alternative's boundaries still constrain that alternative.
+ */
+std::string RawSchemaPatternToEBNF(const std::string& pattern);
+
+// A length bound and a regex still lack a general intersection in the raw
+// converter. Do not widen those grammars unless the pattern implies the bound.
+bool CanSearchRawSchemaPattern(const std::string& pattern, int min_length, int max_length);
+
 }  // namespace xgrammar
 
 #endif  // XGRAMMAR_REGEX_CONVERTER_H_

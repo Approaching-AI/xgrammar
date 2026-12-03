@@ -3799,7 +3799,8 @@ XMLToolCallingConverter::XMLToolCallingConverter(
     RefResolver ref_resolver,
     JSONFormat json_format,
     bool any_order,
-    std::vector<std::string> excludes
+    std::vector<std::string> excludes,
+    bool raw_string_pattern_search
 )
     : JSONSchemaConverter(
           indent,
@@ -3812,7 +3813,8 @@ XMLToolCallingConverter::XMLToolCallingConverter(
       ),
       json_format_(json_format),
       nested_object_level_(0),
-      xml_wrapper_(kKeyWrapperMap.at(json_format)) {
+      xml_wrapper_(kKeyWrapperMap.at(json_format)),
+      raw_string_pattern_search_(raw_string_pattern_search) {
   // XML formatting can add whitespace outside a constrained raw string's rule.
   // Reject exclusions that could straddle that boundary instead of silently bypassing them.
   auto is_padding = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
@@ -4001,6 +4003,12 @@ int32_t XMLToolCallingConverter::GenerateString(
       }
     }
     if (spec.pattern.has_value()) {
+      if (raw_string_pattern_search_ &&
+          CanSearchRawSchemaPattern(*spec.pattern, spec.min_length, spec.max_length)) {
+        return AddSubGrammar(
+            Grammar::FromEBNF("root ::= " + RawSchemaPatternToEBNF(*spec.pattern) + "\n")
+        );
+      }
       return RegexExpression(*spec.pattern, false, /*force_cfg_expansion=*/true);
     }
     const bool bounded = spec.min_length != 0 || spec.max_length != -1;
@@ -5070,7 +5078,8 @@ Grammar JSONSchemaToGrammar(
     std::optional<int> max_whitespace_cnt,
     bool any_order,
     JSONFormat json_format,
-    std::vector<std::string> excludes
+    std::vector<std::string> excludes,
+    bool raw_string_pattern_search
 ) {
   picojson::value schema_value;
   std::string error = ParseJSON(schema_value, schema);
@@ -5117,7 +5126,8 @@ Grammar JSONSchemaToGrammar(
           std::move(ref_resolver),
           json_format,
           any_order,
-          std::move(excludes)
+          std::move(excludes),
+          raw_string_pattern_search
       );
       return converter.Convert(spec);
     }

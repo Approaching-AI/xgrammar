@@ -594,7 +594,8 @@ Grammar JSONSchemaToGrammar(
     std::optional<int> max_whitespace_cnt = std::nullopt,
     bool any_order = false,
     JSONFormat json_format = JSONFormat::kJSON,
-    std::vector<std::string> excludes = {}
+    std::vector<std::string> excludes = {},
+    bool raw_string_pattern_search = false
 );
 
 // ==================== Public API functions (backward compatible) ====================

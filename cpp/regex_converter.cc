@@ -421,4 +421,95 @@ std::string RegexToEBNF(const std::string& regex, bool with_rule_name) {
   }
 }
 
+bool CanSearchRawSchemaPattern(const std::string& pattern, int min_length, int max_length) {
+  return max_length == -1 && (min_length == 0 || (min_length == 1 && pattern == R"(\S)"));
+}
+
+std::string RawSchemaPatternToEBNF(const std::string& pattern) {
+  constexpr const char* kAnyString = "[^]*";
+  if (pattern.empty() || pattern == R"([\s\S]*)") {
+    return kAnyString;
+  }
+  // Match through the first non-space character without forking a candidate
+  // at every position.
+  if (pattern == R"(\S)") {
+    return std::string("[") + kWhitespaceClassBody + "]* [" + kNonWhitespaceClassBody + "] " +
+           kAnyString;
+  }
+
+  struct Branch {
+    size_t begin;
+    size_t end;
+    bool anchored_start = false;
+    bool anchored_end = false;
+  };
+  std::vector<Branch> branches;
+  Branch branch{0, pattern.size()};
+  size_t depth = 0;
+  bool in_class = false;
+  auto legacy = [&]() { return RegexToEBNF(pattern, false); };
+  for (size_t i = 0; i < pattern.size(); ++i) {
+    char c = pattern[i];
+    if (c == '\\') {
+      if (i + 1 == pattern.size()) {
+        return legacy();
+      }
+      ++i;
+    } else if (in_class) {
+      if (c == ']') {
+        in_class = false;
+      }
+    } else if (c == '[') {
+      in_class = true;
+    } else if (c == '(') {
+      ++depth;
+    } else if (c == ')') {
+      if (depth == 0) {
+        return legacy();
+      }
+      --depth;
+    } else if (c == '^') {
+      if (depth != 0 || i != branch.begin) {
+        // The legacy converter has no assertion nodes for internal anchors.
+        // Do not add search wildcards to those patterns.
+        return legacy();
+      }
+      branch.anchored_start = true;
+    } else if (c == '$') {
+      if (depth != 0 || (i + 1 != pattern.size() && pattern[i + 1] != '|')) {
+        return legacy();
+      }
+      branch.anchored_end = true;
+    } else if (c == '|' && depth == 0) {
+      branch.end = i;
+      branches.push_back(branch);
+      branch = {i + 1, pattern.size()};
+    }
+  }
+  if (in_class || depth != 0) {
+    return legacy();
+  }
+  branches.push_back(branch);
+  if (branches.size() == 1 && branch.anchored_start && branch.anchored_end) {
+    return legacy();
+  }
+
+  std::string result = "(";
+  for (const auto& part : branches) {
+    size_t start = part.begin + part.anchored_start;
+    size_t end = part.end - part.anchored_end;
+    if (result.size() > 1) {
+      result += " | ";
+    }
+    if (!part.anchored_start) {
+      result += std::string(kAnyString) + " ";
+    }
+    result += RegexToEBNF(pattern.substr(start, end - start), false);
+    if (!part.anchored_end) {
+      result += std::string(" ") + kAnyString;
+    }
+  }
+  return result + ")";
+}
+
 }  // namespace xgrammar

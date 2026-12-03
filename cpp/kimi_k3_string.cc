@@ -22,7 +22,16 @@ class K3RawString : public GrammarFunctor<> {
 Grammar KimiK3StringGrammar(const std::string& schema) {
   return GrammarNormalizer::Apply(
       K3RawString().Apply(JSONSchemaToGrammar(
-          schema, true, std::nullopt, std::nullopt, true, std::nullopt, false, JSONFormat::kQwenXML
+          schema,
+          true,
+          std::nullopt,
+          std::nullopt,
+          true,
+          std::nullopt,
+          false,
+          JSONFormat::kQwenXML,
+          {},
+          /*raw_string_pattern_search=*/true
       ))
   );
 }

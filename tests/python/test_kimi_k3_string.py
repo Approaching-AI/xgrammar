@@ -93,6 +93,41 @@ def test_schema_preserved(schema, good, bad):
         assert not accepts(compiled, PREFIX + list(text.encode()) + SUFFIX)
 
 
+@pytest.mark.parametrize(
+    "schema, good, bad",
+    [
+        (
+            {"pattern": r"\S", "minLength": 1},
+            ["消", "消耗", "[", "a\nb", "\ta\n", "　消耗　"],
+            ["", " ", "\r\n", "　"],
+        ),
+        ({"pattern": "ab"}, ["ab", "zabz", "\nab\n"], ["b", "a\nb", ""]),
+        ({"pattern": "^ab"}, ["ab", "ab\n"], ["zab", "a"]),
+        ({"pattern": "ab$"}, ["ab", "\nab"], ["abz", "a"]),
+        ({"pattern": "^(?:ab|cd)$"}, ["ab", "cd"], ["zab", "cdz"]),
+        ({"pattern": "^ab|cd$"}, ["abz", "zcd"], ["zab", "cdz", ""]),
+        ({"pattern": r"\^a\$"}, ["x^a$y"], ["a", "^a"]),
+        ({"pattern": "[$^]+"}, ["a^$b"], ["ab"]),
+        ({"pattern": "^$|abc$"}, ["", "abc", "xabc"], ["x", "abcx"]),
+        ({"pattern": r"\S", "maxLength": 1}, ["消"], ["消耗", " "]),
+    ],
+)
+def test_schema_string_pattern_search(schema, good, bad):
+    compiled = compile_tag({"type": "string", **schema}, roundtrip=True)
+    for text in good:
+        assert accepts(compiled, PREFIX + list(text.encode()) + SUFFIX), text
+    for text in bad:
+        assert not accepts(compiled, PREFIX + list(text.encode()) + SUFFIX), text
+    assert not accepts(compiled, PREFIX + [SEP] + SUFFIX)
+
+
+def test_standalone_regex_is_still_a_full_match():
+    compiled = xgr.GrammarCompiler(INFO).compile_regex("ab")
+    matcher = xgr.GrammarMatcher(compiled)
+    assert matcher.accept_string("ab") and matcher.is_completed()
+    assert not xgr.GrammarMatcher(compiled).accept_string("zab")
+
+
 def test_masks_accept_rollback_and_close_branch():
     compiled = compile_tag({"type": "string", "minLength": 2, "maxLength": 3}, roundtrip=True)
     matcher = xgr.GrammarMatcher(compiled, max_rollback_tokens=2048)
