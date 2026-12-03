@@ -21,7 +21,16 @@ class K3RawString : public GrammarFunctor<> {
 
 Grammar KimiK3StringGrammar(const std::string& schema) {
   return GrammarNormalizer::Apply(
-      K3RawString().Apply(Grammar::FromEBNF(QwenXMLToolCallingToEBNF(schema)))
+      K3RawString().Apply(Grammar::FromEBNF(JSONSchemaToEBNF(
+          schema,
+          true,
+          std::nullopt,
+          std::nullopt,
+          true,
+          std::nullopt,
+          JSONFormat::kQwenXML,
+          /*raw_string_pattern_search=*/true
+      )))
   );
 }
 }  // namespace xgrammar

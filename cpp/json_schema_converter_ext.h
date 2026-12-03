@@ -29,7 +29,8 @@ class XMLToolCallingConverter : public JSONSchemaConverter {
       bool any_whitespace,
       std::optional<int> max_whitespace_cnt,
       RefResolver ref_resolver = nullptr,
-      JSONFormat json_format = JSONFormat::kQwenXML
+      JSONFormat json_format = JSONFormat::kQwenXML,
+      bool raw_string_pattern_search = false
   );
 
   /*! \brief Convert SchemaSpec to EBNF with XML format for root object. Note that this function is
@@ -90,6 +91,7 @@ class XMLToolCallingConverter : public JSONSchemaConverter {
   // Track if we're at the root object level
   int nested_object_level_ = 0;
   const XMLWrapper xml_wrapper_;
+  const bool raw_string_pattern_search_;
 };
 
 }  // namespace xgrammar

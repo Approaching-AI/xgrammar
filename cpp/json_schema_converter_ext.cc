@@ -36,11 +36,13 @@ XMLToolCallingConverter::XMLToolCallingConverter(
     bool any_whitespace,
     std::optional<int> max_whitespace_cnt,
     RefResolver ref_resolver,
-    JSONFormat json_format
+    JSONFormat json_format,
+    bool raw_string_pattern_search
 )
     : JSONSchemaConverter(indent, separators, any_whitespace, max_whitespace_cnt, ref_resolver),
       nested_object_level_(0),
-      xml_wrapper_(kKeyWrapperMap.at(json_format)) {}
+      xml_wrapper_(kKeyWrapperMap.at(json_format)),
+      raw_string_pattern_search_(raw_string_pattern_search) {}
 
 std::string XMLToolCallingConverter::Convert(const SchemaSpecPtr& spec) {
   nested_object_level_ = 0;
@@ -139,6 +141,10 @@ std::string XMLToolCallingConverter::GenerateString(
 
     // Check for pattern
     if (spec.pattern.has_value()) {
+      if (raw_string_pattern_search_ &&
+          CanSearchRawSchemaPattern(*spec.pattern, spec.min_length, spec.max_length)) {
+        return RawSchemaPatternToEBNF(*spec.pattern);
+      }
       std::string converted_regex = RegexToEBNF(*spec.pattern, false);
       return converted_regex;
     }

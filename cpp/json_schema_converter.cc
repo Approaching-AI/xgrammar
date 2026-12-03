@@ -3013,14 +3013,22 @@ std::string JSONSchemaToEBNF(
     std::optional<std::pair<std::string, std::string>> separators,
     bool strict_mode,
     std::optional<int> max_whitespace_cnt,
-    JSONFormat json_format
+    JSONFormat json_format,
+    bool raw_string_pattern_search
 ) {
   picojson::value schema_value;
   std::string err = picojson::parse(schema_value, schema);
   XGRAMMAR_CHECK(err.empty()) << "Failed to parse JSON: " << err
                               << ". The JSON string is:" << schema;
   return JSONSchemaToEBNF(
-      schema_value, any_whitespace, indent, separators, strict_mode, max_whitespace_cnt, json_format
+      schema_value,
+      any_whitespace,
+      indent,
+      separators,
+      strict_mode,
+      max_whitespace_cnt,
+      json_format,
+      raw_string_pattern_search
   );
 }
 
@@ -3031,7 +3039,8 @@ std::string JSONSchemaToEBNF(
     std::optional<std::pair<std::string, std::string>> separators,
     bool strict_mode,
     std::optional<int> max_whitespace_cnt,
-    JSONFormat json_format
+    JSONFormat json_format,
+    bool raw_string_pattern_search
 ) {
   // Parse JSON Schema to SchemaSpec
   SchemaParser parser(schema, {strict_mode, json_format});
@@ -3062,7 +3071,13 @@ std::string JSONSchemaToEBNF(
     case JSONFormat::kDeepSeekXML:
     case JSONFormat::kGlmXML: {
       XMLToolCallingConverter converter(
-          indent, separators, any_whitespace, max_whitespace_cnt, ref_resolver, json_format
+          indent,
+          separators,
+          any_whitespace,
+          max_whitespace_cnt,
+          ref_resolver,
+          json_format,
+          raw_string_pattern_search
       );
       return converter.Convert(spec);
     }

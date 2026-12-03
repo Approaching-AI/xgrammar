@@ -469,7 +469,8 @@ std::string JSONSchemaToEBNF(
     std::optional<std::pair<std::string, std::string>> separators = std::nullopt,
     bool strict_mode = true,
     std::optional<int> max_whitespace_cnt = std::nullopt,
-    JSONFormat json_format = JSONFormat::kJSON
+    JSONFormat json_format = JSONFormat::kJSON,
+    bool raw_string_pattern_search = false
 );
 
 /*!
@@ -504,7 +505,8 @@ std::string JSONSchemaToEBNF(
     std::optional<std::pair<std::string, std::string>> separators = std::nullopt,
     bool strict_mode = true,
     std::optional<int> max_whitespace_cnt = std::nullopt,
-    JSONFormat json_format = JSONFormat::kJSON
+    JSONFormat json_format = JSONFormat::kJSON,
+    bool raw_string_pattern_search = false
 );
 
 /*!
