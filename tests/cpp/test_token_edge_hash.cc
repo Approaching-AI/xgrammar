@@ -33,10 +33,8 @@ uint64_t TokenHash(
   fsm.AddEdge(3, 4, 'z', 'z');
   grammar->complete_fsm = fsm.ToCompact();
   grammar->per_rule_fsms.resize(grammar->NumRules());
-  std::vector<bool> accepting_states(5, false);
-  accepting_states[4] = true;
   grammar->per_rule_fsms[0] = CompactFSMWithStartEndWithSize(
-      CompactFSMWithStartEnd(grammar->complete_fsm, 0, accepting_states),
+      CompactFSMWithStartEnd(grammar->complete_fsm, 0, {4}),
       partial ? 5 : 4,
       partial ? 5 : 4
   );
@@ -56,13 +54,9 @@ uint64_t RepeatHash(int32_t lower, int32_t upper, bool partial) {
   grammar->complete_fsm = fsm.ToCompact();
   auto& rules = grammar->per_rule_fsms;
   rules.resize(grammar->NumRules());
-  auto accepting_states = std::vector<bool>(5, false);
-  accepting_states[2] = true;
-  rules[0].emplace(CompactFSMWithStartEnd(grammar->complete_fsm, 0, accepting_states), 3, 2);
+  rules[0].emplace(CompactFSMWithStartEnd(grammar->complete_fsm, 0, {2}), 3, 2);
   if (!partial) {
-    accepting_states[2] = false;
-    accepting_states[4] = true;
-    rules[1].emplace(CompactFSMWithStartEnd(grammar->complete_fsm, 3, accepting_states), 2, 1);
+    rules[1].emplace(CompactFSMWithStartEnd(grammar->complete_fsm, 3, {4}), 2, 1);
   }
   GrammarFSMHasher::Apply(&grammar);
   EXPECT_EQ(grammar->per_rule_fsm_hash_is_partial[0], partial);

@@ -7,7 +7,10 @@
 
 #include <xgrammar/xgrammar.h>
 
+#include <array>
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -1331,7 +1334,7 @@ FSMWithStartEnd GrammarFSMBuilderImpl::Token(const GrammarExpr& expr) {
   std::vector<int32_t> token_ids(expr.begin(), expr.end());
   FSM fsm(2);
   fsm.AddTokenEdge(0, 1, token_ids);
-  return FSMWithStartEnd(fsm, 0, {false, true});
+  return FSMWithStartEnd(fsm, 0, {1});
 }
 
 FSMWithStartEnd GrammarFSMBuilderImpl::ExcludeToken(const GrammarExpr& expr) {
@@ -1339,7 +1342,7 @@ FSMWithStartEnd GrammarFSMBuilderImpl::ExcludeToken(const GrammarExpr& expr) {
   std::vector<int32_t> token_ids(expr.begin(), expr.end());
   FSM fsm(2);
   fsm.AddExcludeTokenEdge(0, 1, token_ids);
-  return FSMWithStartEnd(fsm, 0, {false, true});
+  return FSMWithStartEnd(fsm, 0, {1});
 }
 
 std::optional<FSMWithStartEnd> GrammarFSMBuilderImpl::TokenTagDispatch(
@@ -1349,13 +1352,13 @@ std::optional<FSMWithStartEnd> GrammarFSMBuilderImpl::TokenTagDispatch(
   bool loop = ttd.loop_after_dispatch;
   int num_states = 1 + num_triggers + (loop ? 0 : 1);
   FSM fsm(num_states);
-  std::vector<bool> ends(num_states, false);
+  std::vector<int32_t> ends;
   int start = 0;
-  ends[start] = true;
+  ends.push_back(start);
   int end_state = -1;
   if (!loop) {
     end_state = num_states - 1;
-    ends[end_state] = true;
+    ends.push_back(end_state);
   }
   std::vector<int32_t> self_loop_exclude;
   for (const auto& [token_id, rule_id] : ttd.trigger_rule_pairs) {
@@ -1516,18 +1519,12 @@ std::optional<FSMWithStartEnd> GrammarFSMBuilderImpl::BuildTagDispatch(
   }
   auto trie_fsm = trie_result->GetFsm();
   auto start = trie_result->GetStart();
-  std::unordered_set<int> old_ends;
-  std::vector<bool> ends(trie_fsm.NumStates(), false);
-  for (int end = 0; end < trie_result->NumStates(); end++) {
-    if (trie_result->IsEndState(end)) {
-      old_ends.insert(end);
-    }
-  }
 
-  // The final end states are all but old_ends.
+  // The final end states are all but the trie's original end states.
+  std::vector<int32_t> ends;
   for (int i = 0; i < trie_fsm.NumStates(); i++) {
-    if (old_ends.count(i) == 0) {
-      ends[i] = true;
+    if (!trie_result->IsEndState(i)) {
+      ends.push_back(i);
     }
   }
 
@@ -1538,12 +1535,12 @@ std::optional<FSMWithStartEnd> GrammarFSMBuilderImpl::BuildTagDispatch(
       next_state = start;
     } else {
       next_state = trie_fsm.AddState();
-      ends.push_back(true);
+      ends.push_back(next_state);
     }
     trie_fsm.AddRuleEdge(end_states[i], next_state, string_trigger_rules[i].second);
   }
 
-  return FSMWithStartEnd(trie_fsm, start, ends);
+  return FSMWithStartEnd(trie_fsm, start, std::move(ends));
 }
 
 std::optional<FSMWithStartEnd> GrammarFSMBuilderImpl::TagDispatch(
@@ -1595,6 +1592,13 @@ class RepetitionRangeExpanderImpl : public GrammarMutator {
   int32_t HandleRepetitionRange(
       const std::string& cur_rule_name, int32_t rule_id, int64_t lower, int64_t upper
   );
+
+  int32_t ExpandRepetitionRange(
+      const std::string& cur_rule_name, int32_t grammar_expr_id, int64_t lower, int64_t upper
+  );
+
+  // Identical repetition bodies and bounds share one expanded rule chain (#691).
+  std::map<std::vector<int64_t>, int32_t> repetition_cache_;
 };
 
 /****************** Repetition range helpers ******************/
@@ -1669,10 +1673,6 @@ int32_t RepetitionRangeExpanderImpl::LegacyHandleRepetitionRange(
 int32_t RepetitionRangeExpanderImpl::HandleRepetitionRange(
     const std::string& cur_rule_name, int32_t rule_id, int64_t lower, int64_t upper
 ) {
-  static const int64_t kUnzipThreshold = 128;
-  XGRAMMAR_DCHECK(lower >= 0);
-  XGRAMMAR_DCHECK(upper == -1 || upper >= lower);
-
   // Check if the referred rule is only one single element. If so, we can directly use the element
   // for further optimization.
   int32_t grammar_expr_id = builder_->AddRuleRef(rule_id);
@@ -1685,6 +1685,30 @@ int32_t RepetitionRangeExpanderImpl::HandleRepetitionRange(
       grammar_expr_id = builder_->AddGrammarExpr(base_grammar_->GetGrammarExpr(ref_choice[0]));
     }
   }
+
+  // Copy the expression before expansion, which may grow the builder storage.
+  const auto repeated = builder_->GetGrammarExpr(grammar_expr_id);
+  std::vector<int64_t> key;
+  key.reserve(repeated.size() + 3);
+  key.push_back(static_cast<int64_t>(repeated.type));
+  key.insert(key.end(), repeated.begin(), repeated.end());
+  key.push_back(lower);
+  key.push_back(upper);
+  if (auto it = repetition_cache_.find(key); it != repetition_cache_.end()) {
+    return it->second;
+  }
+  const auto result = ExpandRepetitionRange(cur_rule_name, grammar_expr_id, lower, upper);
+  repetition_cache_.emplace(std::move(key), result);
+  return result;
+}
+
+int32_t RepetitionRangeExpanderImpl::ExpandRepetitionRange(
+    const std::string& cur_rule_name, int32_t grammar_expr_id, int64_t lower, int64_t upper
+) {
+  static const int64_t kUnzipThreshold = 128;
+  XGRAMMAR_DCHECK(lower >= 0);
+  XGRAMMAR_DCHECK(upper == -1 || upper >= lower);
+
   // Case 1.1 small upper (<=threshold), unzip the repetition.
   // Case 1.2 unbounded upper, and lower is also small (<=threshold), unzip the lower part.
   if ((upper != -1 && upper <= kUnzipThreshold) || (upper == -1 && lower <= kUnzipThreshold)) {
@@ -1907,6 +1931,8 @@ class GrammarFSMHasherImpl {
   std::vector<std::vector<int32_t>> ref_graph_from_referee_to_referrer_;
   std::vector<std::vector<FSMEdge>> sorted_edges_;
   std::vector<bool> has_inward_edges_;
+  // Preserve the old scan's lowest-rule-ID order without rescanning all rules.
+  std::priority_queue<int32_t, std::vector<int32_t>, std::greater<int32_t>> ready_to_hash_;
   // Auxiliary offsets are storage locations, not token-edge semantics.
   std::map<int32_t, std::vector<int32_t>> canonical_token_sets_;
 
@@ -1929,12 +1955,13 @@ class GrammarFSMHasherImpl {
    */
   void HashSimpleCycle(const std::vector<int32_t>& simple_cycle);
 
-  /*!
-   * \brief Find a simple fsm that can be hashed. If it can't, it will
-   * call FindSimpleCycle() and try to simplify the graph, and then try to
-   * find a simple fsm again.
-   */
-  int32_t FindSimpleFsmCanBeHashed();
+  bool IsReadyToHash(int32_t rule_id) const {
+    const auto& dependencies = ref_graph_from_referrer_to_referee_[rule_id];
+    return !visited_[rule_id] &&
+           (dependencies.empty() || (dependencies.size() == 1 && dependencies[0] == rule_id));
+  }
+
+  void RemoveHashedDependencies(int32_t rule_id);
 };
 
 uint64_t GrammarFSMHasherImpl::HashTerminalEdge(
@@ -2014,37 +2041,19 @@ void GrammarFSMHasherImpl::HashSimpleCycle(const std::vector<int32_t>& simple_cy
 
   for (int i = 0; i < static_cast<int>(simple_cycle.size()); i++) {
     grammar_->ImplPtr()->per_rule_fsm_hashes[simple_cycle[i]] = local_cycle_hash[i];
-    for (const auto& referer : ref_graph_from_referee_to_referrer_[simple_cycle[i]]) {
-      ref_graph_from_referrer_to_referee_[referer].erase(std::find_if(
-          ref_graph_from_referrer_to_referee_[referer].begin(),
-          ref_graph_from_referrer_to_referee_[referer].end(),
-          [&](int32_t rule_id) { return rule_id == simple_cycle[i]; }
-      ));
-    }
+    RemoveHashedDependencies(simple_cycle[i]);
   }
 }
 
-int32_t GrammarFSMHasherImpl::FindSimpleFsmCanBeHashed() {
-  bool possible_to_find = true;
-  while (possible_to_find) {
-    possible_to_find = false;
-    for (size_t i = 0; i < ref_graph_from_referrer_to_referee_.size(); i++) {
-      if (visited_[i]) {
-        continue;
-      }
-      if (ref_graph_from_referrer_to_referee_[i].empty()) {
-        return i;
-      }
-      if (ref_graph_from_referrer_to_referee_[i].size() == 1 &&
-          ref_graph_from_referrer_to_referee_[i][0] == static_cast<int32_t>(i)) {
-        // Self-recursion fsm.
-        return static_cast<int32_t>(i);
-      }
-    }
-    // Try to find a simple cycle. We must ensure there are not self-recursion cycles.
-    possible_to_find = FindSimpleCycle();
+void GrammarFSMHasherImpl::RemoveHashedDependencies(int32_t rule_id) {
+  for (const auto referrer : ref_graph_from_referee_to_referrer_[rule_id]) {
+    auto& dependencies = ref_graph_from_referrer_to_referee_[referrer];
+    const auto it = std::find(dependencies.begin(), dependencies.end(), rule_id);
+    XGRAMMAR_DCHECK(it != dependencies.end());
+    if (it == dependencies.end()) continue;
+    dependencies.erase(it);
+    if (IsReadyToHash(referrer)) ready_to_hash_.push(referrer);
   }
-  return -1;
 }
 
 void GrammarFSMHasherImpl::Apply(Grammar* grammar) {
@@ -2131,24 +2140,21 @@ void GrammarFSMHasherImpl::Apply(Grammar* grammar) {
     }
   }
 
-  // Find the fsm which can be hashed: a terminal fsm, or a self-recursion fsm.
-  auto current_operating_index = FindSimpleFsmCanBeHashed();
-  while (current_operating_index != -1) {
-    visited_[current_operating_index] = true;
-
-    grammar->ImplPtr()->per_rule_fsm_hashes[current_operating_index] =
-        HashFsm(current_operating_index);
-    // Remove the fsm from the reference graph.
-    for (const auto& referer : ref_graph_from_referee_to_referrer_[current_operating_index]) {
-      ref_graph_from_referrer_to_referee_[referer].erase(std::find_if(
-          ref_graph_from_referrer_to_referee_[referer].begin(),
-          ref_graph_from_referrer_to_referee_[referer].end(),
-          [&](int32_t rule_id) { return rule_id == current_operating_index; }
-      ));
+  ready_to_hash_ = {};
+  for (int32_t id = 0; id < (*grammar)->NumRules(); ++id) {
+    if (IsReadyToHash(id)) ready_to_hash_.push(id);
+  }
+  while (true) {
+    while (!ready_to_hash_.empty()) {
+      const int32_t id = ready_to_hash_.top();
+      ready_to_hash_.pop();
+      if (!IsReadyToHash(id)) continue;
+      visited_[id] = true;
+      grammar->ImplPtr()->per_rule_fsm_hashes[id] = HashFsm(id);
+      RemoveHashedDependencies(id);
     }
-
-    // Find if there are more fsms can be hashed.
-    current_operating_index = FindSimpleFsmCanBeHashed();
+    // Preserve the existing cycle and partial-hash paths for unresolved rules.
+    if (!FindSimpleCycle()) break;
   }
 
   // Try to hash the remaining fsms: they must contain something can't be hashed, like repetition.
@@ -2380,17 +2386,44 @@ class RuleLevelCache::Impl {
 
   void ClearCache();
 
-  friend size_t MemorySize(const Impl* impl) { return impl->current_cache_memory_size_; }
+  friend size_t MemorySize(const Impl* impl) {
+    size_t total = 0;
+    for (const auto& shard : impl->shards_) {
+      total += shard.current_cache_memory_size.load(std::memory_order_relaxed);
+    }
+    return total;
+  }
 
   size_t GetMaxSize() const { return max_cache_memory_size_; }
 
  private:
-  // The cache map: fsm_hash -> fsm_new_node_id -> AdaptiveTokenMask
-  std::mutex mutex_;
+  /*!
+   * \brief The cache is sharded to reduce lock contention: the token mask cache generation
+   * queries and inserts from all compilation threads, and a single global mutex would serialize
+   * them (large grammars issue millions of cache operations).
+   */
+  static constexpr size_t kNumShards = 16;
+
+  struct Shard {
+    std::mutex mutex;
+    std::atomic<size_t> current_cache_memory_size{0};
+    // The cache map: (fsm_hash, node_id, ...) -> index in cache_list
+    List<NodeType> cache_list;
+    std::unordered_map<NodeKey, int> cache;
+  };
+
+  Shard& GetShard(const NodeKey& key) {
+    return shards_[HashCombine(std::get<0>(key), std::get<1>(key)) % kNumShards];
+  }
+
+  /*! \brief The memory budget of one shard. Eviction is performed per shard. */
+  size_t ShardMaxSize() const {
+    return max_cache_memory_size_ == kUnlimitedSize ? kUnlimitedSize
+                                                    : max_cache_memory_size_ / kNumShards;
+  }
+
   const size_t max_cache_memory_size_;
-  int64_t current_cache_memory_size_ = 0;
-  List<NodeType> cache_list_;
-  std::unordered_map<NodeKey, int> cache_;
+  std::array<Shard, kNumShards> shards_;
 };
 
 std::optional<AdaptiveTokenMask> RuleLevelCache::GetCache(
@@ -2433,16 +2466,17 @@ std::optional<AdaptiveTokenMask> RuleLevelCache::Impl::GetCache(
     const int32_t edge_cnt
 ) {
   // Find in the cache.
-  std::lock_guard<std::mutex> lock(mutex_);
   NodeKey key = std::make_tuple(fsm_hash, fsm_new_node_id, state_cnt, edge_cnt);
-  auto it = cache_.find(key);
-  if (it == cache_.end()) {
+  Shard& shard = GetShard(key);
+  std::lock_guard<std::mutex> lock(shard.mutex);
+  auto it = shard.cache.find(key);
+  if (it == shard.cache.end()) {
     return std::nullopt;
   }
 
   // Move the node to the back of the list.
-  cache_list_.MoveBack(it->second);
-  return List<NodeType>::iterator(it->second, cache_list_)->second;
+  shard.cache_list.MoveBack(it->second);
+  return List<NodeType>::iterator(it->second, shard.cache_list)->second;
 }
 
 bool RuleLevelCache::Impl::AddCache(
@@ -2463,38 +2497,42 @@ bool RuleLevelCache::Impl::AddCache(
     AdaptiveTokenMask&& token_mask
 ) {
   // Check if we can add to the cache.
-  std::lock_guard<std::mutex> lock(mutex_);
   NodeKey key = std::make_tuple(fsm_hash, fsm_new_node_id, state_cnt, edge_cnt);
-  if (max_cache_memory_size_ != kUnlimitedSize && MemorySize(token_mask) > max_cache_memory_size_) {
+  Shard& shard = GetShard(key);
+  const size_t shard_max_size = ShardMaxSize();
+  std::lock_guard<std::mutex> lock(shard.mutex);
+  if (shard_max_size != kUnlimitedSize && MemorySize(token_mask) > shard_max_size) {
     // The token mask is too large to be cached.
     return false;
   }
-  if (cache_.find(key) != cache_.end()) {
+  if (shard.cache.find(key) != shard.cache.end()) {
     // Already exists.
     return false;
   }
 
   // Evict old entries if needed.
-  if (max_cache_memory_size_ != kUnlimitedSize) {
+  if (shard_max_size != kUnlimitedSize) {
     size_t new_item_size = MemorySize(token_mask);
-    while ((current_cache_memory_size_) >
-           static_cast<int64_t>(max_cache_memory_size_ - new_item_size)) {
-      auto oldest_it = cache_list_.begin();
-      if (oldest_it == cache_list_.end()) {
+    while (shard.current_cache_memory_size.load(std::memory_order_relaxed) >
+           shard_max_size - new_item_size) {
+      auto oldest_it = shard.cache_list.begin();
+      if (oldest_it == shard.cache_list.end()) {
         // This should not happen if the size of the new item is smaller than
-        // max_cache_memory_size_, but this is a safeguard.
+        // the shard budget, but this is a safeguard.
         break;
       }
-      current_cache_memory_size_ -= MemorySize(oldest_it->second);
-      cache_.erase(oldest_it->first);
-      cache_list_.Erase(oldest_it);
+      shard.current_cache_memory_size.fetch_sub(
+          MemorySize(oldest_it->second), std::memory_order_relaxed
+      );
+      shard.cache.erase(oldest_it->first);
+      shard.cache_list.Erase(oldest_it);
     }
   }
 
   // Add to the cache.
-  auto new_it = cache_list_.PushBack(NodeType(key, std::move(token_mask)));
-  current_cache_memory_size_ += MemorySize(new_it->second);
-  cache_[key] = new_it.Index();
+  auto new_it = shard.cache_list.PushBack(NodeType(key, std::move(token_mask)));
+  shard.current_cache_memory_size.fetch_add(MemorySize(new_it->second), std::memory_order_relaxed);
+  shard.cache[key] = new_it.Index();
   return true;
 }
 
@@ -2502,10 +2540,12 @@ RuleLevelCache::RuleLevelCache(size_t max_cache_memory_size)
     : pimpl_(std::make_shared<Impl>(max_cache_memory_size)) {}
 
 void RuleLevelCache::Impl::ClearCache() {
-  std::lock_guard<std::mutex> lock(mutex_);
-  cache_list_.Clear();
-  cache_.clear();
-  current_cache_memory_size_ = 0;
+  for (auto& shard : shards_) {
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    shard.cache_list.Clear();
+    shard.cache.clear();
+    shard.current_cache_memory_size.store(0, std::memory_order_relaxed);
+  }
 }
 
 size_t MemorySize(const RuleLevelCache& manager) { return MemorySize(manager.ImplPtr()); }

@@ -79,7 +79,7 @@ TEST(XGrammarWideFSMTest, OptimizationsKeepWideLabelsDistinct) {
     fsm.AddEdge(0, 2, 'b', 'b');
     fsm.AddRuleEdge(1, 3, low);
     fsm.AddRuleEdge(2, 3, low + 65536);
-    FSMWithStartEnd source(fsm, 0, {false, false, false, true});
+    FSMWithStartEnd source(fsm, 0, {3});
     auto dfa = source.ToDFA().Unwrap();
     auto minimized = source.MinimizeDFA().Unwrap();
     auto merged = source.MergeEquivalentStates();

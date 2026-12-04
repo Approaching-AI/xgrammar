@@ -25,10 +25,19 @@ std::size_t MemorySize(const Grammar::Impl& impl) {
   /// TODO: Now, we evaluatve memory size of rule strings as sizeof(std::string),
   /// with an assumption that the string is small.
   /// This should be improved in the future.
-  return impl.rules_.size() * sizeof(std::string) + MemorySize(impl.grammar_expr_data_) +
-         MemorySize(impl.grammar_expr_indptr_) + MemorySize(impl.complete_fsm) +
-         MemorySize(impl.per_rule_fsms) + MemorySize(impl.allow_empty_rule_ids) +
-         MemorySize(impl.atomic_token_ids);
+  const auto complete_size = impl.complete_fsm.IsNull() ? 0 : MemorySize(impl.complete_fsm);
+  auto total = impl.rules_.size() * sizeof(std::string) + MemorySize(impl.grammar_expr_data_) +
+               MemorySize(impl.grammar_expr_indptr_) + complete_size +
+               MemorySize(impl.allow_empty_rule_ids) + MemorySize(impl.atomic_token_ids);
+  for (const auto& rule : impl.per_rule_fsms) {
+    if (!rule) continue;
+    auto bytes = MemorySize(*rule);
+    // The optimizer gives every rule a view of the same complete FSM. Charge
+    // the rule's private end-state table, not the shared transitions again.
+    if (rule->GetFsm().GetFsm().ImplPtr() == impl.complete_fsm.ImplPtr()) bytes -= complete_size;
+    total += bytes;
+  }
+  return total;
 }
 
 /******************* Grammar *******************/
