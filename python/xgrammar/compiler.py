@@ -16,8 +16,11 @@ from .structural_tag import StructuralTag
 from .tokenizer_info import TokenizerInfo
 
 _DESERIALIZE_JSON_BYTES = getattr(_core.CompiledGrammar, "deserialize_json_bytes", None)
-if _DESERIALIZE_JSON_BYTES is not None and hasattr(_DESERIALIZE_JSON_BYTES, "release_gil"):
-    _DESERIALIZE_JSON_BYTES.release_gil = True
+_SERIALIZE_COMPACT = getattr(_core, "serialize_compiled_compact", None)
+_DESERIALIZE_COMPACT = getattr(_core, "deserialize_compiled_compact", None)
+for _native in (_DESERIALIZE_JSON_BYTES, _SERIALIZE_COMPACT, _DESERIALIZE_COMPACT):
+    if _native is not None and hasattr(_native, "release_gil"):
+        _native.release_gil = True
 
 
 class CompiledGrammar(XGRObject):
@@ -64,6 +67,24 @@ class CompiledGrammar(XGRObject):
         return self._handle.serialize_json()
 
     supports_json_bytes = _DESERIALIZE_JSON_BYTES is not None
+    supports_compact_artifact = _SERIALIZE_COMPACT is not None and _DESERIALIZE_COMPACT is not None
+
+    def serialize_compact(self, max_bytes: int) -> bytes:
+        """Return a private IPC blob, or empty bytes if it exceeds max_bytes."""
+        if not self.supports_compact_artifact:
+            raise NotImplementedError("Compact grammar artifacts are not available")
+        return _SERIALIZE_COMPACT(self._handle, max_bytes)
+
+    @staticmethod
+    def deserialize_compact(
+        blob: bytes, tokenizer_info: TokenizerInfo, max_mask_bytes: int
+    ) -> "CompiledGrammar":
+        """Restore a versioned IPC blob with a bounded expanded mask size."""
+        if not CompiledGrammar.supports_compact_artifact:
+            raise NotImplementedError("Compact grammar artifacts are not available")
+        return CompiledGrammar._create_from_handle(
+            _DESERIALIZE_COMPACT(blob, tokenizer_info._handle, max_mask_bytes)
+        )
 
     @staticmethod
     def deserialize_json(

@@ -882,6 +882,36 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   // ----- Global functions: testing, kernels, config, exceptions -----
   refl::GlobalDef()
       .def(
+          "xgrammar.tvm_ffi_binding.serialize_compiled_compact",
+          [](O grammar_ref, int64_t max_bytes) {
+            if (max_bytes <= 0) TVM_FFI_THROW(ValueError) << "Invalid compact artifact limit";
+            return ffi::Bytes(
+                grammar_ref.as<CompiledGrammarObj>()->value.SerializeCompact(
+                    static_cast<size_t>(max_bytes)
+                )
+            );
+          }
+      )
+      .def(
+          "xgrammar.tvm_ffi_binding.deserialize_compiled_compact",
+          [](ffi::Bytes blob, O tokenizer_ref, int64_t max_mask_bytes) {
+            if (max_mask_bytes <= 0) TVM_FFI_THROW(ValueError) << "Invalid expanded grammar limit";
+            XGRAMMAR_FFI_TRY_BEGIN();
+            const auto& tokenizer_info = tokenizer_ref.as<TokenizerInfoObj>()->value;
+            auto result = CompiledGrammar::DeserializeCompact(
+                std::string_view(blob.data(), blob.size()), tokenizer_info,
+                static_cast<size_t>(max_mask_bytes)
+            );
+            if (const auto* error = std::get_if<SerializationError>(&result)) {
+              std::visit([](const auto& e) { throw e; }, *error);
+            }
+            return ffi::ObjectRef(ffi::make_object<CompiledGrammarObj>(
+                std::move(std::get<CompiledGrammar>(result))
+            ));
+            XGRAMMAR_FFI_TRY_END();
+          }
+      )
+      .def(
           "xgrammar.tvm_ffi_binding.testing._json_schema_to_ebnf",
           [](ffi::String schema,
              bool any_whitespace,

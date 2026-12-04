@@ -612,6 +612,9 @@ class FSMWithStartEndBase {
   /*! \brief Returns the start state of the FSM. */
   int GetStart() const { return start_; }
 
+  /*! \brief Return the stored DFA flag without recomputing it. */
+  bool IsMarkedDFA() const { return is_dfa_; }
+
   /*! \brief Return sorted end-state IDs, without storing a dense shared-FSM bitmap. */
   const std::vector<int32_t>& GetEnds() const { return ends_; }
 
@@ -901,8 +904,11 @@ class CompactFSMWithStartEnd : public FSMWithStartEndBase<CompactFSM> {
   // For serialization only
   CompactFSMWithStartEnd() = default;
 
-  explicit CompactFSMWithStartEnd(const CompactFSM& fsm, int start, std::vector<int32_t> ends)
-      : FSMWithStartEndBase<CompactFSM>(fsm, start, std::move(ends)), edge_num_(fsm.GetNumEdges()) {}
+  explicit CompactFSMWithStartEnd(
+      const CompactFSM& fsm, int start, std::vector<int32_t> ends, bool is_dfa = false
+  )
+      : FSMWithStartEndBase<CompactFSM>(fsm, start, std::move(ends), is_dfa),
+        edge_num_(fsm.GetNumEdges()) {}
 
   using FSMWithStartEndBase<CompactFSM>::FSMWithStartEndBase;
 

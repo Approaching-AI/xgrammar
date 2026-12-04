@@ -129,6 +129,10 @@ class DynamicBitset {
   /*! \brief Get the size of the bitset. */
   int Size() const { return size_; }
 
+  /*! \brief Raw 32-bit words, including any unused bits in the last word. */
+  const uint32_t* Words() const { return data_; }
+  uint32_t* Words() { return data_; }
+
   /*! \brief Set the whole bitset to true. */
   void Set() {
     XGRAMMAR_DCHECK(data_);
