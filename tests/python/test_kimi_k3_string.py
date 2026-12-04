@@ -106,6 +106,20 @@ def test_schema_preserved(schema, good, bad):
         ({"pattern": "ab$"}, ["ab", "\nab"], ["abz", "a"]),
         ({"pattern": "^(?:ab|cd)$"}, ["ab", "cd"], ["zab", "cdz"]),
         ({"pattern": "^ab|cd$"}, ["abz", "zcd"], ["zab", "cdz", ""]),
+        ({"pattern": "(?:^ab|cd$)"}, ["abz", "zcd"], ["zab", "cdz", ""]),
+        ({"pattern": "((?:^ab|cd$))$"}, ["ab", "zcd"], ["abz", "zab", "cdz"]),
+        ({"pattern": "(?<group>^ab|cd$)|xy"}, ["abz", "zcd", "zxyz"], ["zab", "cdz"]),
+        ({"pattern": "^(?:ab|cd$)"}, ["abz", "cd"], ["zab", "cdz", "zcd"]),
+        ({"pattern": "^(?:a*)$"}, ["", "a", "aaa"], ["b", "ab", "\n"]),
+        ({"pattern": "^a{0}$"}, [""], ["a", "b"]),
+        ({"pattern": "a{1,4}"}, ["zaz"], ["", "z"]),
+        (
+            {"pattern": "a.b"},
+            ["xaXby", "xa🙂by", "\naXb\n"],
+            ["ab", "xa\nby", "xa\rby", "xa\u2028by", "xa\u2029by"],
+        ),
+        ({"pattern": r"a\.b"}, ["xa.by"], ["xaXby"]),
+        ({"pattern": "a[.]b"}, ["xa.by"], ["xaXby"]),
         ({"pattern": r"\^a\$"}, ["x^a$y"], ["a", "^a"]),
         ({"pattern": "[$^]+"}, ["a^$b"], ["ab"]),
         ({"pattern": "^$|abc$"}, ["", "abc", "xabc"], ["x", "abcx"]),
@@ -126,6 +140,44 @@ def test_standalone_regex_is_still_a_full_match():
     matcher = xgr.GrammarMatcher(compiled)
     assert matcher.accept_string("ab") and matcher.is_completed()
     assert not xgr.GrammarMatcher(compiled).accept_string("zab")
+    dot = xgr.GrammarMatcher(xgr.GrammarCompiler(INFO).compile_regex("a.b"))
+    assert dot.accept_string("a\nb") and dot.is_completed()
+
+
+def test_raw_dot_mask_excludes_unicode_line_terminators():
+    values = ["aXb", "a🙂b", "a\nb", "a\rb", "a\u2028b", "a\u2029b"]
+    vocab = VOCAB + [value.encode() for value in values]
+    info = xgr.TokenizerInfo(vocab, stop_token_ids=[256])
+    compiled = xgr.GrammarCompiler(info).compile_structural_tag(
+        tag({"type": "string", "pattern": "^a.b$"})
+    )
+    matcher = xgr.GrammarMatcher(compiled)
+    for token in PREFIX:
+        assert matcher.accept_token(token)
+    mask = xgr.allocate_token_bitmask(1, len(vocab))
+    matcher.fill_next_token_bitmask(mask)
+    for index, value in enumerate(values):
+        token = len(VOCAB) + index
+        allowed = bool((int(mask[0, token // 32]) >> (token % 32)) & 1)
+        assert allowed == (index < 2), value
+
+
+@pytest.mark.parametrize(
+    "pattern", ["a*", "(ab)?", "a{0}", "a{0,1000000}", "^a*", "a*$", "(?:^a|b*)", "(?:|ab)"]
+)
+def test_nullable_pattern_uses_unconstrained_raw_string(pattern):
+    compiled = compile_tag({"type": "string", "pattern": pattern}, roundtrip=True)
+    unconstrained = compile_tag({"type": "string", "pattern": r"[\s\S]*"}, roundtrip=True)
+    for text in ["", "abc", "b\n", "消耗🙂"]:
+        assert accepts(compiled, PREFIX + list(text.encode()) + SUFFIX)
+    # Check the compiled raw-string rule, not just equivalent acceptance.
+    assert str(compiled.grammar) == str(unconstrained.grammar)
+
+
+@pytest.mark.parametrize("pattern", ["a*|[z-a]", "a*|(?=z)", "a*|^(", "a*\0b"])
+def test_nullable_pattern_does_not_hide_invalid_or_unsupported_alternative(pattern):
+    with pytest.raises(RuntimeError):
+        compile_tag({"type": "string", "pattern": pattern})
 
 
 def test_masks_accept_rollback_and_close_branch():

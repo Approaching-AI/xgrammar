@@ -4,11 +4,15 @@
  */
 #include "regex_converter.h"
 
+#include <algorithm>
 #include <iostream>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
+#include "grammar_functor.h"
+#include "grammar_parser.h"
 #include "support/encoding.h"
 #include "support/logging.h"
 #include "support/utils.h"
@@ -22,9 +26,10 @@ namespace xgrammar {
  */
 class RegexConverter {
  public:
-  explicit RegexConverter(const std::string& regex) : regex_(regex) {
+  explicit RegexConverter(const std::string& regex, bool raw_schema_pattern = false)
+      : raw_schema_pattern_(raw_schema_pattern) {
     if (!regex.empty()) {
-      regex_codepoints_ = ParseUTF8(regex_.c_str(), false);
+      regex_codepoints_ = ParseUTF8(regex.c_str(), false);
       if (regex_codepoints_[0] == kInvalidUTF8) {
         XGRAMMAR_LOG(FATAL) << "The regex is not a valid UTF-8 string.";
         XGRAMMAR_UNREACHABLE();
@@ -55,7 +60,7 @@ class RegexConverter {
    */
   void HandleGroupModifier();
 
-  std::string regex_;
+  bool raw_schema_pattern_;
   std::vector<TCodepoint> regex_codepoints_;
   TCodepoint* start_;
   TCodepoint* current_;
@@ -327,7 +332,8 @@ std::string RegexConverter::Convert() {
         RaiseError("Unmatched ')'");
       }
       // Special case: if the previous character is '|', add an empty string to the result.
-      if (current_ != start_ && current_[-1] == '|') {
+      if ((current_ != start_ && current_[-1] == '|') ||
+          (raw_schema_pattern_ && !result_ebnf_.empty() && result_ebnf_.back() == '|')) {
         AddEBNFSegment("\"\"");
       }
       --parenthesis_level_;
@@ -359,6 +365,10 @@ std::string RegexConverter::Convert() {
       }
     } else if (*current_ == '|') {
       is_empty = false;
+      if (raw_schema_pattern_ &&
+          (result_ebnf_.empty() || result_ebnf_.back() == '|' || result_ebnf_.back() == '(')) {
+        AddEBNFSegment("\"\"");
+      }
       AddEBNFSegment("|");
       ++current_;
     } else if (*current_ == '\\') {
@@ -366,7 +376,12 @@ std::string RegexConverter::Convert() {
       AddEBNFSegment(HandleEscape());
     } else if (*current_ == '.') {
       is_empty = false;
-      AddEBNFSegment(R"([\u0000-\U0010FFFF])");
+      // The old matcher builds negated classes in an ASCII-only FSM. Use positive ranges
+      // to exclude all four ECMAScript line terminators, including LS and PS.
+      AddEBNFSegment(
+          raw_schema_pattern_ ? R"([\x00-\x09\x0b-\x0c\x0e-\u2027\u202a-\U0010FFFF])"
+                              : R"([\u0000-\U0010FFFF])"
+      );
       ++current_;
     } else {
       is_empty = false;
@@ -377,6 +392,9 @@ std::string RegexConverter::Convert() {
   }
   if (parenthesis_level_ != 0) {
     RaiseError("The parenthesis is not closed.");
+  }
+  if (raw_schema_pattern_ && !result_ebnf_.empty() && result_ebnf_.back() == '|') {
+    AddEBNFSegment("\"\"");
   }
   if (is_empty) {
     AddEBNFSegment("\"\"");
@@ -397,7 +415,126 @@ bool CanSearchRawSchemaPattern(const std::string& pattern, int min_length, int m
   return max_length == -1 && (min_length == 0 || (min_length == 1 && pattern == R"(\S)"));
 }
 
+namespace {
+
+struct SearchBranch {
+  std::string_view body;
+  bool anchored_start;
+  bool anchored_end;
+};
+
+// An unquantified group covering an entire alternative preserves its boundaries. Peel it
+// and inherit outer anchors without distributing arbitrary concatenations or quantifiers.
+bool CollectSearchBranches(
+    std::string_view pattern,
+    bool anchored_start,
+    bool anchored_end,
+    size_t nesting,
+    std::vector<SearchBranch>* branches
+) {
+  // Bound the repeated scans of deeply nested anchored patterns.
+  if (nesting == 64) {
+    return false;
+  }
+  size_t depth = 0;
+  bool in_class = false;
+  size_t begin = 0;
+  size_t last_anchor = std::string_view::npos;
+  size_t first_group_end = std::string_view::npos;
+  bool nested_anchor = false;
+  bool leading_anchor = false;
+  for (size_t i = 0; i <= pattern.size(); ++i) {
+    if (i == pattern.size() || (!in_class && depth == 0 && pattern[i] == '|')) {
+      if (in_class || depth != 0) {
+        return false;
+      }
+      bool trailing_anchor = last_anchor != std::string_view::npos && last_anchor + 1 == i;
+      if (last_anchor != std::string_view::npos && !trailing_anchor) {
+        return false;
+      }
+      auto body =
+          pattern.substr(begin + leading_anchor, i - begin - leading_anchor - trailing_anchor);
+      bool start = anchored_start || leading_anchor;
+      bool end = anchored_end || trailing_anchor;
+      if (!nested_anchor) {
+        branches->push_back({body, start, end});
+      } else {
+        if (body.empty() || body.front() != '(' || first_group_end != i - trailing_anchor - 1) {
+          return false;
+        }
+        size_t content = 1;
+        if (body.substr(0, 3) == "(?:") {
+          content = 3;
+        } else if (body.substr(0, 3) == "(?<") {
+          size_t name_end = body.find('>', 3);
+          if (name_end == std::string_view::npos ||
+              body.substr(3, name_end - 3)
+                      .find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz") !=
+                  std::string_view::npos) {
+            return false;
+          }
+          content = name_end + 1;
+        } else if (body.size() > 1 && body[1] == '?') {
+          return false;
+        }
+        if (!CollectSearchBranches(
+                body.substr(content, body.size() - content - 1), start, end, nesting + 1, branches
+            )) {
+          return false;
+        }
+      }
+      begin = i + 1;
+      last_anchor = first_group_end = std::string_view::npos;
+      nested_anchor = leading_anchor = false;
+      continue;
+    }
+    char c = pattern[i];
+    if (c == '\\') {
+      if (i + 1 == pattern.size()) {
+        return false;
+      }
+      ++i;
+    } else if (in_class) {
+      if (c == ']') {
+        in_class = false;
+      }
+    } else if (c == '[') {
+      in_class = true;
+    } else if (c == '(') {
+      ++depth;
+    } else if (c == ')') {
+      if (depth == 0) {
+        return false;
+      }
+      if (--depth == 0 && first_group_end == std::string_view::npos) {
+        first_group_end = i;
+      }
+    } else if (c == '^') {
+      if (depth != 0) {
+        nested_anchor = true;
+      } else if (i == begin) {
+        leading_anchor = true;
+      } else {
+        return false;
+      }
+    } else if (c == '$') {
+      if (depth != 0) {
+        nested_anchor = true;
+      } else if (last_anchor == std::string_view::npos) {
+        last_anchor = i;
+      } else {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
 std::string RawSchemaPatternToEBNF(const std::string& pattern) {
+  XGRAMMAR_CHECK(pattern.find('\0') == std::string::npos)
+      << "The regex must not contain null characters.";
   constexpr const char* kAnyString = "[^]*";
   if (pattern.empty() || pattern == R"([\s\S]*)") {
     return kAnyString;
@@ -411,83 +548,55 @@ std::string RawSchemaPatternToEBNF(const std::string& pattern) {
     constexpr const char* kSchemaNonWhitespace =
         R"(\x00-\x08\x0e-\x1f\x21-\x9f\xa1-\u167f\u1681-\u1fff\u200b-\u2027\u202a-\u202e)"
         R"(\u2030-\u205e\u2060-\u2fff\u3001-\ufefe\uff00-\U0010FFFF)";
-    return std::string("[") + kSchemaWhitespace + "]* [" + kSchemaNonWhitespace + "] " +
-           kAnyString;
+    return std::string("[") + kSchemaWhitespace + "]* [" + kSchemaNonWhitespace + "] " + kAnyString;
   }
 
-  struct Branch {
-    size_t begin;
-    size_t end;
-    bool anchored_start = false;
-    bool anchored_end = false;
-  };
-  std::vector<Branch> branches;
-  Branch branch{0, pattern.size()};
-  size_t depth = 0;
-  bool in_class = false;
-  auto legacy = [&]() { return RegexToEBNF(pattern, false); };
-  for (size_t i = 0; i < pattern.size(); ++i) {
-    char c = pattern[i];
-    if (c == '\\') {
-      if (i + 1 == pattern.size()) {
-        return legacy();
-      }
-      ++i;
-    } else if (in_class) {
-      if (c == ']') {
-        in_class = false;
-      }
-    } else if (c == '[') {
-      in_class = true;
-    } else if (c == '(') {
-      ++depth;
-    } else if (c == ')') {
-      if (depth == 0) {
-        return legacy();
-      }
-      --depth;
-    } else if (c == '^') {
-      if (depth != 0 || i != branch.begin) {
-        // The legacy converter has no assertion nodes for internal anchors.
-        // Do not add search wildcards to those patterns.
-        return legacy();
-      }
-      branch.anchored_start = true;
-    } else if (c == '$') {
-      if (depth != 0 || (i + 1 != pattern.size() && pattern[i + 1] != '|')) {
-        return legacy();
-      }
-      branch.anchored_end = true;
-    } else if (c == '|' && depth == 0) {
-      branch.end = i;
-      branches.push_back(branch);
-      branch = {i + 1, pattern.size()};
-    }
-  }
-  if (in_class || depth != 0) {
-    return legacy();
-  }
-  branches.push_back(branch);
-  if (branches.size() == 1 && branch.anchored_start && branch.anchored_end) {
-    return legacy();
+  std::vector<SearchBranch> branches;
+  if (!CollectSearchBranches(pattern, false, false, 0, &branches)) {
+    // The legacy converter has no assertion nodes for arbitrary internal anchors. Retain
+    // its full-match behavior rather than adding search wildcards after dropping assertions.
+    return RegexConverter(pattern, /*raw_schema_pattern=*/true).Convert();
   }
 
   std::string result = "(";
+  bool accepts_all = false;
   for (const auto& part : branches) {
-    size_t start = part.begin + part.anchored_start;
-    size_t end = part.end - part.anchored_end;
-    if (result.size() > 1) {
+    if (result.size() != 1) {
       result += " | ";
     }
     if (!part.anchored_start) {
-      result += std::string(kAnyString) + " ";
+      result += kAnyString;
+      result += " ";
     }
-    result += RegexToEBNF(pattern.substr(start, end - start), false);
+    std::string body(part.body);
+    auto converted = RegexConverter(body, /*raw_schema_pattern=*/true).Convert();
+    result += "(" + converted + ")";
     if (!part.anchored_end) {
-      result += std::string(" ") + kAnyString;
+      result += " ";
+      result += kAnyString;
+    }
+    if (!accepts_all && !(part.anchored_start && part.anchored_end) &&
+        (body.empty() || body.find_first_of("|?*{(") != std::string::npos)) {
+      // The body has no remaining assertions. A nullable body matches every input even
+      // if it is pinned to one boundary; two anchors instead restrict it to empty input.
+      // Literal-only expressions and single characters with '+' cannot be nullable.
+      // This branch has no RegexFSMBuilder::MatchesEmpty. Reuse its EBNF nullability
+      // analyzer; expansion handles lower-bound-zero repeats such as a{0}.
+      auto grammar = Grammar::FromEBNF("root ::= " + converted + "\n");
+      if (body.find('{') != std::string::npos) {
+        grammar = RepetitionRangeExpander::Apply(grammar);
+      }
+      const auto nullable = AllowEmptyRuleAnalyzer::Apply(grammar);
+      accepts_all = std::binary_search(nullable.begin(), nullable.end(), grammar->GetRootRuleId());
     }
   }
-  return result + ")";
+  result += ")";
+  if (accepts_all) {
+    // Validate all alternatives before eliding them (e.g. a malformed class in a sibling).
+    ParseEBNF("root ::= " + result + "\n");
+    return kAnyString;
+  }
+  return result;
 }
 
 }  // namespace xgrammar
