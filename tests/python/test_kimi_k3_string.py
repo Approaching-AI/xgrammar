@@ -106,6 +106,18 @@ def test_schema_preserved(schema, good, bad):
         ({"pattern": "ab$"}, ["ab", "\nab"], ["abz", "a"]),
         ({"pattern": "^(?:ab|cd)$"}, ["ab", "cd"], ["zab", "cdz"]),
         ({"pattern": "^ab|cd$"}, ["abz", "zcd"], ["zab", "cdz", ""]),
+        ({"pattern": "(?:^ab|cd$)"}, ["abz", "zcd"], ["zab", "cdz", ""]),
+        ({"pattern": "((?:^ab|cd$))$"}, ["ab", "zcd"], ["abz", "zab", "cdz"]),
+        ({"pattern": "(?<group>^ab|cd$)|xy"}, ["abz", "zcd", "zxyz"], ["zab", "cdz"]),
+        ({"pattern": "^(?:ab|cd$)"}, ["abz", "cd"], ["zab", "cdz", "zcd"]),
+        ({"pattern": "^(?:a*)$"}, ["", "a", "aaa"], ["b", "ab", "\n"]),
+        (
+            {"pattern": "a.b"},
+            ["xaXby", "xa🙂by", "\naXb\n"],
+            ["ab", "xa\nby", "xa\rby", "xa\u2028by", "xa\u2029by"],
+        ),
+        ({"pattern": r"a\.b"}, ["xa.by"], ["xaXby"]),
+        ({"pattern": "a[.]b"}, ["xa.by"], ["xaXby"]),
         ({"pattern": r"\^a\$"}, ["x^a$y"], ["a", "^a"]),
         ({"pattern": "[$^]+"}, ["a^$b"], ["ab"]),
         ({"pattern": "^$|abc$"}, ["", "abc", "xabc"], ["x", "abcx"]),
@@ -126,6 +138,24 @@ def test_standalone_regex_is_still_a_full_match():
     matcher = xgr.GrammarMatcher(compiled)
     assert matcher.accept_string("ab") and matcher.is_completed()
     assert not xgr.GrammarMatcher(compiled).accept_string("zab")
+    dot = xgr.GrammarMatcher(xgr.GrammarCompiler(INFO).compile_regex("a.b"))
+    assert dot.accept_string("a\nb") and dot.is_completed()
+
+
+@pytest.mark.parametrize("pattern", ["a*", "(ab)?", "a{0}", "^a*", "a*$", "(?:^a|b*)"])
+def test_nullable_pattern_uses_unconstrained_raw_string(pattern):
+    compiled = compile_tag({"type": "string", "pattern": pattern}, roundtrip=True)
+    unconstrained = compile_tag({"type": "string", "pattern": r"[\s\S]*"}, roundtrip=True)
+    for text in ["", "abc", "b\n", "消耗🙂"]:
+        assert accepts(compiled, PREFIX + list(text.encode()) + SUFFIX)
+    # Check the compiled raw-string rule, not just equivalent acceptance.
+    assert str(compiled.grammar) == str(unconstrained.grammar)
+
+
+@pytest.mark.parametrize("pattern", ["a*|[z-a]", "a*|(?=z)", "a*|^("])
+def test_nullable_pattern_does_not_hide_invalid_or_unsupported_alternative(pattern):
+    with pytest.raises(RuntimeError):
+        compile_tag({"type": "string", "pattern": pattern})
 
 
 def test_masks_accept_rollback_and_close_branch():

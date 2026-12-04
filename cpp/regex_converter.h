@@ -18,7 +18,7 @@ std::string RegexToEBNF(const std::string& regex, bool with_rule_name = true);
 
 /*!
  * \brief Convert a raw JSON Schema pattern to a substring-matching EBNF expression.
- * Anchors at each top-level alternative's boundaries still constrain that alternative.
+ * Boundary anchors are preserved across alternatives and groups wrapping whole alternatives.
  */
 std::string RawSchemaPatternToEBNF(const std::string& pattern);
 
