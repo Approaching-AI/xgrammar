@@ -222,6 +222,110 @@ def test_bounded_raw_mask_with_multi_byte_tokens_and_fork():
     verify(fork)
 
 
+@pytest.mark.parametrize("restore", [None, "json", "compact"])
+def test_large_bounded_raw_mask_counted_interior_and_boundary(restore):
+    extra = [
+        b"abc",
+        b"abcd",
+        b"<|close|>",
+        b"<|close|>argument<|sep|>",
+        "你好".encode(),
+        b"\xe4\xbd",
+        b"\xa0a",
+        b"\x80",
+        b"b" * 256,
+    ]
+    vocab = VOCAB + extra
+    info = xgr.TokenizerInfo(vocab, stop_token_ids=[256])
+    compiled = xgr.GrammarCompiler(info).compile_structural_tag(
+        tag({"type": "string", "minLength": 2, "maxLength": 140})
+    )
+    assert "_counted" in str(compiled.grammar)
+    if restore == "json":
+        compiled = xgr.CompiledGrammar.deserialize_json(compiled.serialize_json(), info)
+    elif restore == "compact":
+        compiled = xgr.CompiledGrammar.deserialize_compact(
+            compiled.serialize_compact(16 << 20), info, 32 << 20
+        )
+    matcher = xgr.GrammarMatcher(compiled, max_rollback_tokens=8)
+    mask = xgr.allocate_token_bitmask(1, len(vocab))
+
+    def verify(m):
+        m.fill_next_token_bitmask(mask)
+        for token in range(len(vocab)):
+            allowed = bool((int(mask[0, token // 32]) >> (token % 32)) & 1)
+            accepted = m.accept_token(token)
+            if accepted:
+                m.rollback(1)
+            assert allowed == accepted, token
+
+    for token in PREFIX:
+        assert matcher.accept_token(token)
+    verify(matcher)
+    assert not matcher.accept_token(CLOSE)
+    assert matcher.accept_token(len(VOCAB) + 4)  # Two Unicode codepoints meet the lower bound.
+    verify(matcher)
+    assert matcher.accept_token(CLOSE)
+    matcher.rollback(1)
+    assert matcher.accept_token(len(VOCAB) + 2)  # Same bytes, but ordinary string data.
+    for _ in range(120):
+        assert matcher.accept_token(ord("a"))
+    verify(matcher)
+    fork = matcher.fork()
+    assert matcher.accept_token(len(VOCAB) + 5)  # Start a split UTF-8 codepoint.
+    verify(matcher)
+    assert matcher.accept_token(len(VOCAB) + 6)  # Finish that codepoint and add one ASCII char.
+    verify(matcher)
+    for _ in range(7):
+        assert matcher.accept_token(ord("a"))
+    verify(matcher)
+    assert not matcher.accept_token(ord("a"))
+    for token in SUFFIX:
+        assert matcher.accept_token(token)
+    assert matcher.is_completed()
+    verify(fork)
+
+
+def test_large_bounded_raw_replays_tokens_that_cross_into_a_byte_suffix():
+    extra = [b"aEND", b"END", b"EN", b"D", b"aa", b"aaa"]
+    vocab = VOCAB + extra
+    info = xgr.TokenizerInfo(vocab, stop_token_ids=[256])
+    raw_then_literal = StructuralTag(
+        atomic_token_ranges=[("[BOS]", "[PAD]")],
+        format=SequenceFormat(
+            elements=[
+                TokenFormat(token="<|open|>"),
+                JSONSchemaFormat(
+                    json_schema={"type": "string", "minLength": 130, "maxLength": 132},
+                    style="kimi_k3_string",
+                ),
+                ConstStringFormat(value="END"),
+                TokenFormat(token="<|sep|>"),
+            ]
+        ),
+    )
+    compiled = xgr.GrammarCompiler(info).compile_structural_tag(raw_then_literal)
+    matcher = xgr.GrammarMatcher(compiled)
+    mask = xgr.allocate_token_bitmask(1, len(vocab))
+    assert matcher.accept_token(OPEN)
+    for n in range(133):
+        if n in (0, 120, 129, 130, 131, 132):
+            matcher.fill_next_token_bitmask(mask)
+            for token in range(len(vocab)):
+                allowed = bool((int(mask[0, token // 32]) >> (token % 32)) & 1)
+                accepted = matcher.accept_token(token)
+                if accepted:
+                    matcher.rollback(1)
+                assert allowed == accepted, (n, token)
+        if n < 132:
+            assert matcher.accept_token(ord("a"))
+    assert not matcher.accept_token(len(VOCAB))  # Cannot consume a 133rd raw character.
+    matcher.rollback(1)
+    assert matcher.accept_token(len(VOCAB))  # One raw character, followed by the entire suffix.
+    assert matcher.accept_token(SEP)
+    assert matcher.is_completed()
+
+
 @pytest.mark.parametrize("roundtrip", [False, True])
 def test_nested_bounded_string_mask_matches_exact_acceptance(roundtrip):
     extra = [

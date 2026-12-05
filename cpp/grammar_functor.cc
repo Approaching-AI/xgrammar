@@ -2210,13 +2210,15 @@ class RepetitionRangeExpanderImpl : public GrammarMutator {
       // start state alone. The byte string after the repetition goes into that rule too, so the
       // edge's target still has the character edges PopulateRepeatInteriorBitsets looks for.
       counted_repetition_ = false;
-      const int32_t follow_id = VisitExpr(grammar_expr[i + 1]);
+      std::vector<int32_t> counted_elements{element_id};
+      if (follow_byte_.has_value()) {
+        counted_elements.push_back(VisitExpr(grammar_expr[++i]));
+      }
       const int32_t counted_rule_id = builder_->AddRuleWithHint(
           cur_rule_name_ + "_counted",
-          builder_->AddChoices({builder_->AddSequence({element_id, follow_id})})
+          builder_->AddChoices({builder_->AddSequence(counted_elements)})
       );
       sequence_ids.push_back(builder_->AddRuleRef(counted_rule_id));
-      ++i;
     }
     follow_byte_ = std::nullopt;
     return builder_->AddSequence(sequence_ids);
@@ -2461,7 +2463,21 @@ int32_t RepetitionRangeExpanderImpl::HandleRepetitionRange(
     }
     counted = excluded;
   }
+  // K3 raw string fields end with an atomic token, not a byte excluded by the character
+  // class. Keep the whole Unicode repetition in one state instead of expanding up to 128
+  // competing states. The matcher accepts from the interior mask as far as the count allows.
+  const bool counted_raw =
+      !base_grammar_->atomic_token_ids.empty() && upper > 1 &&
+      repeated_expr.type == GrammarBuilder::GrammarExprType::kCharacterClass &&
+      repeated_expr.size() == 3 && repeated_expr[0] == 0 && repeated_expr[1] == 0 &&
+      repeated_expr[2] == 0x10ffff && !HasCharBudgetRules() && !HasLazyRules();
+  if (counted_raw) {
+    counted = true;
+    follow_byte_ = std::nullopt;
+  }
   counted_repetition_ = counted;
+  const int64_t counted_follow =
+      counted ? (follow_byte_.has_value() ? static_cast<int64_t>(*follow_byte_) : -2) : -1;
 
   // Memoize on (content of the repeated expr, lower, upper, and the byte after a counted one) so
   // that identical repetitions share one expansion instead of each producing its own chain of
@@ -2472,7 +2488,7 @@ int32_t RepetitionRangeExpanderImpl::HandleRepetitionRange(
   cache_key.insert(cache_key.end(), repeated_expr.begin(), repeated_expr.end());
   cache_key.push_back(lower);
   cache_key.push_back(upper);
-  cache_key.push_back(counted ? *follow_byte_ : -1);
+  cache_key.push_back(counted_follow);
   auto it = repetition_cache_.find(cache_key);
   if (it != repetition_cache_.end()) {
     return it->second;
@@ -2503,7 +2519,7 @@ int32_t RepetitionRangeExpanderImpl::ExpandRepetitionRange(
   if (counted) {
     const auto repeated_expr = builder_->GetGrammarExpr(grammar_expr_id);
     std::vector<int32_t> body_key(repeated_expr.begin(), repeated_expr.end());
-    body_key.push_back(*follow_byte_);
+    body_key.push_back(follow_byte_.has_value() ? static_cast<int32_t>(*follow_byte_) : -2);
     auto [it, inserted] = counted_body_rule_ids_.try_emplace(std::move(body_key), -1);
     if (inserted) {
       it->second = builder_->AddRuleWithHint(

@@ -91,6 +91,11 @@ struct AdaptiveTokenMask {
   std::vector<DynamicBitset> repeat_interior_bitsets;
   std::vector<std::pair<int32_t, int32_t>> repeat_exit_tokens;
 
+  // For a raw character body whose following rule may also accept bytes, the bitset is
+  // only a positive proof. This shorter replay list is used if even the longest candidate
+  // fits; otherwise the original list is used, skipping tokens already covered by the bitset.
+  std::optional<std::vector<int32_t>> repeat_interior_uncertain_indices;
+
   /*! \brief Default constructor. Only for deserialization. */
   AdaptiveTokenMask() = default;
 
@@ -115,7 +120,8 @@ struct AdaptiveTokenMask {
     return MemorySize(mask.uncertain_indices) + MemorySize(mask.accepted_indices) +
            MemorySize(mask.rejected_indices) + MemorySize(mask.accepted_bitset) +
            MemorySize(mask.repeat_interior_char_counts) + MemorySize(mask.repeat_interior_bitsets) +
-           MemorySize(mask.repeat_exit_tokens);
+           MemorySize(mask.repeat_exit_tokens) +
+           MemorySize(mask.repeat_interior_uncertain_indices);
   }
 };
 

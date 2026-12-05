@@ -112,6 +112,7 @@ struct RepetitionFollowBytes {
   ByteSet under_all;
   ByteSet under_any;
   int32_t max_upper = 0;
+  bool accept_interior_only = false;
 };
 
 /*!
@@ -123,6 +124,8 @@ struct RepetitionFollowBytes {
  * inside the class stays in the repetition up to its first byte outside the class and cannot leave
  * it earlier, so its legality depends only on the repetition bounds and the repetitions done in
  * the parent: see PopulateRepeatInteriorBitsets.
+ * A raw Unicode body in an atomic-token grammar also qualifies for an accept-only mask.
+ * If a token does not fit in that body, its caller may still accept the remaining bytes.
  *
  * \return For each rule, the bytes that can follow its repetitions, or nullopt when the rule does
  * not qualify.
@@ -145,6 +148,22 @@ std::vector<std::optional<RepetitionFollowBytes>> FindCountedRepetitionBodies(co
   std::vector<bool> disqualified(num_rules, false);
   std::vector<bool> referenced(num_rules, false);
   std::vector<RepetitionFollowBytes> follow_bytes(num_rules, {ByteSet().set(), ByteSet()});
+  if (!grammar->atomic_token_ids.empty()) {
+    bool has_lazy = false;
+    for (int32_t rule_id = 0; rule_id < num_rules; ++rule_id) {
+      has_lazy |= grammar->GetRule(rule_id).is_lazy;
+    }
+    if (!has_lazy) {
+      for (int32_t rule_id = 0; rule_id < num_rules; ++rule_id) {
+        if (!first_bytes[rule_id].has_value()) continue;
+        const auto body = UnwrapSingleElement(
+            grammar, grammar->GetGrammarExpr(grammar->GetRule(rule_id).body_expr_id)
+        );
+        follow_bytes[rule_id].accept_interior_only =
+            body.size() == 3 && body[0] == 0 && body[1] == 0 && body[2] == 0x10ffff;
+      }
+    }
+  }
   for (int32_t rule_id = 0; rule_id < num_rules; ++rule_id) {
     if (const auto* suffix_stop_info = grammar->GetSuffixStopInfo(rule_id)) {
       for (int32_t ref : {suffix_stop_info->body_rule_id, suffix_stop_info->marker_rule_id}) {
@@ -174,6 +193,12 @@ std::vector<std::optional<RepetitionFollowBytes>> FindCountedRepetitionBodies(co
           continue;
         }
         referenced[body_rule_id] = true;
+        if (follow_bytes[body_rule_id].accept_interior_only) {
+          // We do not infer rejection or recognize transitions to the caller in this mode.
+          // A successful traversal within the class alone is enough when the count fits.
+          follow_bytes[body_rule_id].max_upper = INT32_MAX;
+          continue;
+        }
         if (rule_fsm->GetFsm().IsEndState(edge.target)) {
           disqualified[body_rule_id] = true;
           continue;
@@ -290,6 +315,7 @@ void PopulateRepeatInteriorBitsets(
     mask.repeat_interior_char_counts.clear();
     mask.repeat_interior_bitsets.clear();
     mask.repeat_exit_tokens.clear();
+    mask.repeat_interior_uncertain_indices.reset();
     if (state.rule_id < 0 || !counted_repetition_bodies[state.rule_id].has_value()) {
       continue;
     }
@@ -297,14 +323,40 @@ void PopulateRepeatInteriorBitsets(
     if (state.element_id != fsm.GetStart()) {
       continue;
     }
+    const auto& follow = *counted_repetition_bodies[state.rule_id];
+    if (follow.accept_interior_only) {
+      // Leave the on-wire mask untouched. The bitset proves the uncertain tokens in it can
+      // finish inside the repeat, without consuming a caller's delimiter or taking a token edge.
+      std::map<int32_t, std::vector<int32_t>> by_repetitions;
+      std::vector<int32_t> still_uncertain;
+      for (int32_t index : mask.uncertain_indices) {
+        const auto& [token_id, token] = sorted_vocab[index];
+        const auto token_class = ClassifyRepetitionToken(fsm, follow, token);
+        if (!token.empty() && token_class.kind == RepetitionTokenClass::kBudget) {
+          by_repetitions[token_class.num_repetitions].push_back(token_id);
+        } else {
+          still_uncertain.push_back(index);
+        }
+      }
+      for (const auto& [count, token_ids] : by_repetitions) {
+        DynamicBitset cumulative = mask.repeat_interior_bitsets.empty()
+                                       ? DynamicBitset(tokenizer_info.GetVocabSize())
+                                       : mask.repeat_interior_bitsets.back();
+        for (int32_t id : token_ids) cumulative.Set(id, true);
+        mask.repeat_interior_char_counts.push_back(count);
+        mask.repeat_interior_bitsets.push_back(std::move(cumulative));
+      }
+      if (!by_repetitions.empty()) {
+        mask.repeat_interior_uncertain_indices = std::move(still_uncertain);
+      }
+      continue;
+    }
     // Bucket the budget-decided tokens by the repetitions they consume, keeping the
     // sorted-vocabulary order.
     std::map<int32_t, std::vector<int32_t>> tokens_by_repetitions;
     std::vector<int32_t> decided_indices;
     for (int32_t index = 0; index < static_cast<int32_t>(sorted_vocab.size()); ++index) {
-      const auto token_class = ClassifyRepetitionToken(
-          fsm, *counted_repetition_bodies[state.rule_id], sorted_vocab[index].second
-      );
+      const auto token_class = ClassifyRepetitionToken(fsm, follow, sorted_vocab[index].second);
       if (token_class.kind == RepetitionTokenClass::kBudget) {
         tokens_by_repetitions[token_class.num_repetitions].push_back(index);
       } else if (token_class.kind == RepetitionTokenClass::kExit) {
